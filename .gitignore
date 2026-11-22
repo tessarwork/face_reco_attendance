@@ -1,0 +1,10 @@
+.venv/
+*.npz
+*.csv
+models/
+others/
+evaluation_threshold/
+test_*
+__pycache__/
+*.zip
+*.jpg

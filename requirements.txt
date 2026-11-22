@@ -1,0 +1,16 @@
+# ==========================================
+# Absen Engine - Dependencies
+# ==========================================
+
+# --- Core Inference & Recognition ---
+numpy>=1.24.0
+opencv-python>=4.6.0
+onnx>=1.14.0
+onnxruntime>=1.16.0
+pyzmq>=25.0.0
+
+# --- Training & Finetuning Utilities (utilities/) ---
+#torch>=2.0.0
+#torchvision>=0.15.0
+#matplotlib>=3.6.0
+#Pillow>=9.5.0
