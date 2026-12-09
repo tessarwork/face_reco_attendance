@@ -8,3 +8,7 @@ test_*
 __pycache__/
 *.zip
 *.jpg
+*.db
+*.db-wal
+*.db-shm
+controller/absen-controller

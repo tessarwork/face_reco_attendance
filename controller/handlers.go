@@ -1,0 +1,550 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+)
+
+// APIHandler menangani endpoint REST API dan meneruskan request biner ke Worker Pool via ZeroMQ.
+type APIHandler struct {
+	client         WorkerClient
+	maxUploadBytes int64
+	logger         *slog.Logger
+}
+
+// NewAPIHandler menginisialisasi REST API handler.
+func NewAPIHandler(client WorkerClient, maxUploadBytes int64, logger *slog.Logger) *APIHandler {
+	if maxUploadBytes <= 0 {
+		maxUploadBytes = 5 << 20 // Default 5 MB
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &APIHandler{
+		client:         client,
+		maxUploadBytes: maxUploadBytes,
+		logger:         logger,
+	}
+}
+
+// RegisterRoutes mendaftarkan seluruh rute HTTP menggunakan standard library ServeMux (Go 1.22+).
+func (h *APIHandler) RegisterRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /health", h.HandleHealth)
+	mux.HandleFunc("POST /api/v1/enroll", h.HandleEnroll)
+	mux.HandleFunc("POST /api/v1/verify", h.HandleVerify)
+	mux.HandleFunc("POST /api/v1/identify", h.HandleIdentify)
+	mux.HandleFunc("GET /api/v1/profiles/{user_id}", h.HandleGetProfile)
+	mux.HandleFunc("DELETE /api/v1/profiles/{user_id}", h.HandleDeleteProfile)
+	mux.HandleFunc("GET /api/v1/logs", h.HandleGetLogs)
+}
+
+// HandleHealth mengecek konektivitas end-to-end: Controller -> Broker -> Worker -> FaceEngine.
+func (h *APIHandler) HandleHealth(w http.ResponseWriter, r *http.Request) {
+	reqID := RequestIDFromContext(r.Context())
+	resp, err := h.client.Call(r.Context(), map[string]any{"action": "ping"})
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"status":      "DOWN",
+			"request_id":  reqID,
+			"controller":  "ALIVE",
+			"worker":      "UNREACHABLE",
+			"face_engine": "UNKNOWN",
+			"message":     err.Error(),
+		})
+		return
+	}
+
+	workerStatus, _ := resp["status"].(string)
+	engineStatus, _ := resp["face_engine"].(string)
+	workerID, _ := resp["worker_id"].(string)
+
+	if workerStatus == "ALIVE" && engineStatus == "ALIVE" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":      "UP",
+			"request_id":  reqID,
+			"controller":  "ALIVE",
+			"worker":      workerStatus,
+			"worker_id":   workerID,
+			"face_engine": engineStatus,
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+		"status":      "DEGRADED",
+		"request_id":  reqID,
+		"controller":  "ALIVE",
+		"worker":      workerStatus,
+		"worker_id":   workerID,
+		"face_engine": engineStatus,
+		"message":     "Inference engine is unreachable from worker",
+	})
+}
+
+// HandleEnroll menerima 1 foto wajah (multipart/form-data) untuk pendaftaran user baru / overwrite.
+func (h *APIHandler) HandleEnroll(w http.ResponseWriter, r *http.Request) {
+	reqID := RequestIDFromContext(r.Context())
+
+	imgBytes, statusCode, err := h.parseMultipartSingleImage(w, r, "image")
+	if err != nil {
+		writeError(w, statusCode, reqID, "INVALID_REQUEST", err.Error())
+		return
+	}
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
+
+	userID := strings.TrimSpace(r.FormValue("user_id"))
+	if userID == "" {
+		writeError(w, http.StatusBadRequest, reqID, "INVALID_REQUEST", "Form field 'user_id' is required")
+		return
+	}
+
+	header := map[string]any{
+		"action":     "enroll",
+		"request_id": reqID,
+		"user_id":    userID,
+		"full_name":  strings.TrimSpace(r.FormValue("full_name")),
+	}
+
+	if ok, val, err := parseOptionalBool(r.FormValue("overwrite")); err != nil {
+		writeError(w, http.StatusBadRequest, reqID, "INVALID_REQUEST", "Invalid boolean for 'overwrite'")
+		return
+	} else if ok {
+		header["overwrite"] = val
+	}
+
+	if ok, val, err := parseOptionalBool(r.FormValue("check_duplicate")); err != nil {
+		writeError(w, http.StatusBadRequest, reqID, "INVALID_REQUEST", "Invalid boolean for 'check_duplicate'")
+		return
+	} else if ok {
+		header["check_duplicate"] = val
+	}
+
+	if ok, val, err := parseOptionalFloat(r.FormValue("duplicate_threshold")); err != nil {
+		writeError(w, http.StatusBadRequest, reqID, "INVALID_REQUEST", "Invalid float for 'duplicate_threshold'")
+		return
+	} else if ok {
+		header["duplicate_threshold"] = val
+	}
+
+	if err := attachOptionalMetadata(r, header); err != nil {
+		writeError(w, http.StatusBadRequest, reqID, "INVALID_REQUEST", err.Error())
+		return
+	}
+
+	resp, err := h.client.Call(r.Context(), header, imgBytes)
+	if err != nil {
+		h.handleWorkerError(w, reqID, err)
+		return
+	}
+
+	writeJSON(w, mapEnrollHTTPStatus(resp), resp)
+}
+
+// HandleVerify menerima foto selfie + user_id untuk verifikasi 1:1 absensi.
+func (h *APIHandler) HandleVerify(w http.ResponseWriter, r *http.Request) {
+	reqID := RequestIDFromContext(r.Context())
+
+	imgBytes, statusCode, err := h.parseMultipartSingleImage(w, r, "image")
+	if err != nil {
+		writeError(w, statusCode, reqID, "INVALID_REQUEST", err.Error())
+		return
+	}
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
+
+	userID := strings.TrimSpace(r.FormValue("user_id"))
+	if userID == "" {
+		writeError(w, http.StatusBadRequest, reqID, "INVALID_REQUEST", "Form field 'user_id' is required")
+		return
+	}
+
+	checkType := strings.ToUpper(strings.TrimSpace(r.FormValue("check_type")))
+	if checkType == "" {
+		checkType = "CHECK_IN"
+	}
+
+	header := map[string]any{
+		"action":     "verify",
+		"request_id": reqID,
+		"user_id":    userID,
+		"check_type": checkType,
+	}
+
+	if ok, val, err := parseOptionalFloat(r.FormValue("threshold")); err != nil {
+		writeError(w, http.StatusBadRequest, reqID, "INVALID_REQUEST", "Invalid float for 'threshold'")
+		return
+	} else if ok {
+		header["threshold"] = val
+	}
+
+	if ok, val, err := parseOptionalInt(r.FormValue("cooldown_seconds")); err != nil || (ok && val < 0) {
+		writeError(w, http.StatusBadRequest, reqID, "INVALID_REQUEST", "Invalid integer for 'cooldown_seconds'")
+		return
+	} else if ok {
+		header["cooldown_seconds"] = val
+	}
+
+	if err := attachOptionalMetadata(r, header); err != nil {
+		writeError(w, http.StatusBadRequest, reqID, "INVALID_REQUEST", err.Error())
+		return
+	}
+
+	resp, err := h.client.Call(r.Context(), header, imgBytes)
+	if err != nil {
+		h.handleWorkerError(w, reqID, err)
+		return
+	}
+
+	writeJSON(w, mapVerifyHTTPStatus(resp), resp)
+}
+
+// HandleIdentify menangani mode opsional 1:N identification (kiosk / tanpa user_id).
+func (h *APIHandler) HandleIdentify(w http.ResponseWriter, r *http.Request) {
+	reqID := RequestIDFromContext(r.Context())
+
+	imgBytes, statusCode, err := h.parseMultipartSingleImage(w, r, "image")
+	if err != nil {
+		writeError(w, statusCode, reqID, "INVALID_REQUEST", err.Error())
+		return
+	}
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
+
+	checkType := strings.ToUpper(strings.TrimSpace(r.FormValue("check_type")))
+	if checkType == "" {
+		checkType = "IDENTIFY"
+	}
+
+	header := map[string]any{
+		"action":     "identify",
+		"request_id": reqID,
+		"check_type": checkType,
+	}
+
+	if ok, val, err := parseOptionalFloat(r.FormValue("threshold")); err != nil {
+		writeError(w, http.StatusBadRequest, reqID, "INVALID_REQUEST", "Invalid float for 'threshold'")
+		return
+	} else if ok {
+		header["threshold"] = val
+	}
+
+	if err := attachOptionalMetadata(r, header); err != nil {
+		writeError(w, http.StatusBadRequest, reqID, "INVALID_REQUEST", err.Error())
+		return
+	}
+
+	resp, err := h.client.Call(r.Context(), header, imgBytes)
+	if err != nil {
+		h.handleWorkerError(w, reqID, err)
+		return
+	}
+
+	writeJSON(w, mapIdentifyHTTPStatus(resp), resp)
+}
+
+// HandleGetProfile mengambil metadata profil wajah user_id tertentu.
+func (h *APIHandler) HandleGetProfile(w http.ResponseWriter, r *http.Request) {
+	reqID := RequestIDFromContext(r.Context())
+	userID := strings.TrimSpace(r.PathValue("user_id"))
+	if userID == "" {
+		writeError(w, http.StatusBadRequest, reqID, "INVALID_REQUEST", "Path parameter 'user_id' is required")
+		return
+	}
+
+	resp, err := h.client.Call(r.Context(), map[string]any{
+		"action":     "get_profile",
+		"request_id": reqID,
+		"user_id":    userID,
+	})
+	if err != nil {
+		h.handleWorkerError(w, reqID, err)
+		return
+	}
+
+	exists, _ := resp["exists"].(bool)
+	if !exists {
+		writeJSON(w, http.StatusNotFound, resp)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// HandleDeleteProfile menonaktifkan profil (soft delete default) atau menghapus permanen (?hard=true).
+func (h *APIHandler) HandleDeleteProfile(w http.ResponseWriter, r *http.Request) {
+	reqID := RequestIDFromContext(r.Context())
+	userID := strings.TrimSpace(r.PathValue("user_id"))
+	if userID == "" {
+		writeError(w, http.StatusBadRequest, reqID, "INVALID_REQUEST", "Path parameter 'user_id' is required")
+		return
+	}
+
+	action := "deactivate_profile"
+	if ok, hard, err := parseOptionalBool(r.URL.Query().Get("hard")); err != nil {
+		writeError(w, http.StatusBadRequest, reqID, "INVALID_REQUEST", "Invalid boolean for query param 'hard'")
+		return
+	} else if ok && hard {
+		action = "delete_profile"
+	}
+
+	resp, err := h.client.Call(r.Context(), map[string]any{
+		"action":     action,
+		"request_id": reqID,
+		"user_id":    userID,
+	})
+	if err != nil {
+		h.handleWorkerError(w, reqID, err)
+		return
+	}
+
+	statusStr, _ := resp["status"].(string)
+	if statusStr == "USER_NOT_FOUND" {
+		writeJSON(w, http.StatusNotFound, resp)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// HandleGetLogs mengambil riwayat log absensi dan audit biometrik.
+func (h *APIHandler) HandleGetLogs(w http.ResponseWriter, r *http.Request) {
+	reqID := RequestIDFromContext(r.Context())
+	q := r.URL.Query()
+
+	header := map[string]any{
+		"action":     "get_logs",
+		"request_id": reqID,
+	}
+
+	if uid := strings.TrimSpace(q.Get("user_id")); uid != "" {
+		header["user_id"] = uid
+	}
+
+	limit := 50
+	if ok, val, err := parseOptionalInt(q.Get("limit")); err != nil || (ok && (val < 1 || val > 500)) {
+		writeError(w, http.StatusBadRequest, reqID, "INVALID_REQUEST", "Query param 'limit' must be between 1 and 500")
+		return
+	} else if ok {
+		limit = val
+	}
+	header["limit"] = limit
+
+	resp, err := h.client.Call(r.Context(), header)
+	if err != nil {
+		h.handleWorkerError(w, reqID, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// parseMultipartSingleImage memvalidasi batas ukuran, jumlah file (tepat 1), dan magic bytes gambar.
+func (h *APIHandler) parseMultipartSingleImage(w http.ResponseWriter, r *http.Request, field string) ([]byte, int, error) {
+	// Batasi ukuran total body untuk mencegah kehabisan memori (file + 1 MB overhead form)
+	r.Body = http.MaxBytesReader(w, r.Body, h.maxUploadBytes+(1<<20))
+
+	if err := r.ParseMultipartForm(h.maxUploadBytes); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return nil, http.StatusRequestEntityTooLarge, fmt.Errorf("request payload exceeds maximum limit of %d MB", h.maxUploadBytes>>20)
+		}
+		return nil, http.StatusBadRequest, fmt.Errorf("invalid multipart/form-data payload: %v", err)
+	}
+
+	files := r.MultipartForm.File[field]
+	if len(files) == 0 {
+		return nil, http.StatusBadRequest, fmt.Errorf("file field '%s' is required", field)
+	}
+	if len(files) > 1 {
+		return nil, http.StatusBadRequest, fmt.Errorf("file field '%s' must contain exactly 1 image", field)
+	}
+
+	f, err := files[0].Open()
+	if err != nil {
+		return nil, http.StatusBadRequest, fmt.Errorf("failed to open uploaded file: %v", err)
+	}
+	defer f.Close()
+
+	data, err := io.ReadAll(io.LimitReader(f, h.maxUploadBytes+1))
+	if err != nil {
+		return nil, http.StatusBadRequest, fmt.Errorf("failed to read uploaded file: %v", err)
+	}
+	if len(data) == 0 {
+		return nil, http.StatusBadRequest, errors.New("uploaded image file is empty")
+	}
+	if int64(len(data)) > h.maxUploadBytes {
+		return nil, http.StatusRequestEntityTooLarge, fmt.Errorf("image exceeds maximum size of %d MB", h.maxUploadBytes>>20)
+	}
+
+	// Validasi magic bytes gambar langsung di edge Go sebelum meneruskan ke Python
+	mimeType := http.DetectContentType(data)
+	switch mimeType {
+	case "image/jpeg", "image/png", "image/webp":
+		return data, http.StatusOK, nil
+	default:
+		return nil, http.StatusUnsupportedMediaType, fmt.Errorf("unsupported image type '%s' (allowed: image/jpeg, image/png, image/webp)", mimeType)
+	}
+}
+
+func attachOptionalMetadata(r *http.Request, header map[string]any) error {
+	if ok, lat, err := parseOptionalFloat(r.FormValue("latitude")); err != nil {
+		return errors.New("invalid float for 'latitude'")
+	} else if ok {
+		header["latitude"] = lat
+	}
+
+	if ok, lng, err := parseOptionalFloat(r.FormValue("longitude")); err != nil {
+		return errors.New("invalid float for 'longitude'")
+	} else if ok {
+		header["longitude"] = lng
+	}
+
+	if dev := strings.TrimSpace(r.FormValue("device_info")); dev != "" {
+		header["device_info"] = dev
+	}
+
+	if snap := strings.TrimSpace(r.FormValue("snapshot_path")); snap != "" {
+		header["snapshot_path"] = snap
+	}
+
+	if rawMeta := strings.TrimSpace(r.FormValue("extra_meta")); rawMeta != "" {
+		var meta map[string]any
+		if err := json.Unmarshal([]byte(rawMeta), &meta); err != nil {
+			return errors.New("invalid JSON object for 'extra_meta'")
+		}
+		header["extra_meta"] = meta
+	}
+
+	return nil
+}
+
+func parseOptionalFloat(s string) (bool, float64, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false, 0, nil
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	return true, v, err
+}
+
+func parseOptionalInt(s string) (bool, int, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false, 0, nil
+	}
+	v, err := strconv.Atoi(s)
+	return true, v, err
+}
+
+func parseOptionalBool(s string) (bool, bool, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return false, false, nil
+	}
+	v, err := strconv.ParseBool(s)
+	return true, v, err
+}
+
+func (h *APIHandler) handleWorkerError(w http.ResponseWriter, reqID string, err error) {
+	h.logger.Error("worker_call_failed", "request_id", reqID, "error", err)
+
+	switch {
+	case errors.Is(err, ErrWorkerTimeout) || errors.Is(err, context.DeadlineExceeded):
+		writeError(w, http.StatusGatewayTimeout, reqID, "GATEWAY_TIMEOUT", "Request timed out waiting for AI worker")
+	case errors.Is(err, ErrWorkerUnavailable) || errors.Is(err, ErrPoolClosed):
+		writeError(w, http.StatusServiceUnavailable, reqID, "SERVICE_UNAVAILABLE", "AI worker service is currently unavailable")
+	default:
+		writeError(w, http.StatusBadGateway, reqID, "BAD_GATEWAY", "Failed to communicate with AI worker")
+	}
+}
+
+func mapEnrollHTTPStatus(resp map[string]any) int {
+	status, _ := resp["status"].(string)
+	switch status {
+	case "ENROLLED":
+		if overwrite, _ := resp["is_overwrite"].(bool); overwrite {
+			return http.StatusOK
+		}
+		return http.StatusCreated
+	case "ALREADY_ENROLLED", "DUPLICATE_FACE":
+		return http.StatusConflict
+	case "NO_FACE", "MULTIPLE_FACES", "FACE_TOO_SMALL", "LOW_CONFIDENCE":
+		return http.StatusUnprocessableEntity
+	case "INVALID_REQUEST":
+		return http.StatusBadRequest
+	case "ENGINE_UNAVAILABLE":
+		return http.StatusServiceUnavailable
+	default:
+		return http.StatusInternalServerError
+	}
+}
+
+func mapVerifyHTTPStatus(resp map[string]any) int {
+	status, _ := resp["status"].(string)
+	switch status {
+	case "MATCH", "MISMATCH":
+		return http.StatusOK
+	case "USER_NOT_FOUND":
+		return http.StatusNotFound
+	case "USER_INACTIVE":
+		return http.StatusForbidden
+	case "COOLDOWN":
+		return http.StatusTooManyRequests
+	case "NO_FACE", "MULTIPLE_FACES", "FACE_TOO_SMALL", "LOW_CONFIDENCE":
+		return http.StatusUnprocessableEntity
+	case "INVALID_REQUEST":
+		return http.StatusBadRequest
+	case "ENGINE_UNAVAILABLE":
+		return http.StatusServiceUnavailable
+	default:
+		return http.StatusInternalServerError
+	}
+}
+
+func mapIdentifyHTTPStatus(resp map[string]any) int {
+	status, _ := resp["status"].(string)
+	switch status {
+	case "MATCH", "UNKNOWN":
+		return http.StatusOK
+	case "NO_PROFILES":
+		return http.StatusNotFound
+	case "NO_FACE", "MULTIPLE_FACES", "FACE_TOO_SMALL", "LOW_CONFIDENCE":
+		return http.StatusUnprocessableEntity
+	case "INVALID_REQUEST":
+		return http.StatusBadRequest
+	case "ENGINE_UNAVAILABLE":
+		return http.StatusServiceUnavailable
+	default:
+		return http.StatusInternalServerError
+	}
+}
+
+func writeError(w http.ResponseWriter, statusCode int, reqID, code, message string) {
+	writeJSON(w, statusCode, map[string]any{
+		"success":    false,
+		"request_id": reqID,
+		"status":     code,
+		"message":    message,
+	})
+}
+
+func writeJSON(w http.ResponseWriter, statusCode int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(statusCode)
+	_ = json.NewEncoder(w).Encode(payload)
+}
