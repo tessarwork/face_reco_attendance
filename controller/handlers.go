@@ -10,17 +10,29 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
-// APIHandler menangani endpoint REST API dan meneruskan request biner ke Worker Pool via ZeroMQ.
+// APIHandler menangani endpoint REST API, auth RBAC, geofencing, shift rules, dan ZMQ forwarding.
 type APIHandler struct {
 	client         WorkerClient
+	auth           *AuthService
+	geofence       GeofenceConfig
+	schedule       WorkSchedule
 	maxUploadBytes int64
 	logger         *slog.Logger
+	nowFunc        func() time.Time
 }
 
-// NewAPIHandler menginisialisasi REST API handler.
-func NewAPIHandler(client WorkerClient, maxUploadBytes int64, logger *slog.Logger) *APIHandler {
+// NewAPIHandler menginisialisasi REST API handler lengkap untuk mode standalone.
+func NewAPIHandler(
+	client WorkerClient,
+	auth *AuthService,
+	geofence GeofenceConfig,
+	schedule WorkSchedule,
+	maxUploadBytes int64,
+	logger *slog.Logger,
+) *APIHandler {
 	if maxUploadBytes <= 0 {
 		maxUploadBytes = 5 << 20 // Default 5 MB
 	}
@@ -29,20 +41,32 @@ func NewAPIHandler(client WorkerClient, maxUploadBytes int64, logger *slog.Logge
 	}
 	return &APIHandler{
 		client:         client,
+		auth:           auth,
+		geofence:       geofence,
+		schedule:       schedule,
 		maxUploadBytes: maxUploadBytes,
 		logger:         logger,
+		nowFunc:        time.Now,
 	}
 }
 
-// RegisterRoutes mendaftarkan seluruh rute HTTP menggunakan standard library ServeMux (Go 1.22+).
+// RegisterRoutes mendaftarkan seluruh rute HTTP beserta proteksi RBAC (Go 1.22+ ServeMux).
 func (h *APIHandler) RegisterRoutes(mux *http.ServeMux) {
+	// Publik (tanpa token)
 	mux.HandleFunc("GET /health", h.HandleHealth)
-	mux.HandleFunc("POST /api/v1/enroll", h.HandleEnroll)
-	mux.HandleFunc("POST /api/v1/verify", h.HandleVerify)
-	mux.HandleFunc("POST /api/v1/identify", h.HandleIdentify)
-	mux.HandleFunc("GET /api/v1/profiles/{user_id}", h.HandleGetProfile)
-	mux.HandleFunc("DELETE /api/v1/profiles/{user_id}", h.HandleDeleteProfile)
-	mux.HandleFunc("GET /api/v1/logs", h.HandleGetLogs)
+	mux.HandleFunc("POST /api/v1/auth/login", h.HandleLogin)
+
+	// Karyawan & Admin (wajib JWT valid)
+	mux.HandleFunc("POST /api/v1/verify", h.auth.RequireAuth(h.HandleVerify))
+	mux.HandleFunc("GET /api/v1/logs/me", h.auth.RequireAuth(h.HandleGetMyLogs))
+
+	// Khusus ADMIN (wajib JWT valid + role == ADMIN)
+	mux.HandleFunc("POST /api/v1/admin/users", h.auth.RequireRole("ADMIN", h.HandleCreateUser))
+	mux.HandleFunc("POST /api/v1/enroll", h.auth.RequireRole("ADMIN", h.HandleEnroll))
+	mux.HandleFunc("POST /api/v1/identify", h.auth.RequireRole("ADMIN", h.HandleIdentify))
+	mux.HandleFunc("GET /api/v1/profiles/{user_id}", h.auth.RequireRole("ADMIN", h.HandleGetProfile))
+	mux.HandleFunc("DELETE /api/v1/profiles/{user_id}", h.auth.RequireRole("ADMIN", h.HandleDeleteProfile))
+	mux.HandleFunc("GET /api/v1/logs", h.auth.RequireRole("ADMIN", h.HandleGetLogs))
 }
 
 // HandleHealth mengecek konektivitas end-to-end: Controller -> Broker -> Worker -> FaceEngine.
@@ -88,7 +112,7 @@ func (h *APIHandler) HandleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// HandleEnroll menerima 1 foto wajah (multipart/form-data) untuk pendaftaran user baru / overwrite.
+// HandleEnroll menerima 1 foto wajah (multipart/form-data) untuk pendaftaran user baru / overwrite (ADMIN only).
 func (h *APIHandler) HandleEnroll(w http.ResponseWriter, r *http.Request) {
 	reqID := RequestIDFromContext(r.Context())
 
@@ -151,9 +175,15 @@ func (h *APIHandler) HandleEnroll(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, mapEnrollHTTPStatus(resp), resp)
 }
 
-// HandleVerify menerima foto selfie + user_id untuk verifikasi 1:1 absensi.
+// HandleVerify menerima foto selfie untuk verifikasi 1:1 absensi.
+// user_id diambil PAKSA dari JWT (anti-impersonation), lalu melewati Geofence & Shift Rules.
 func (h *APIHandler) HandleVerify(w http.ResponseWriter, r *http.Request) {
 	reqID := RequestIDFromContext(r.Context())
+	claims, ok := ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, reqID, "UNAUTHORIZED", "Missing auth context")
+		return
+	}
 
 	imgBytes, statusCode, err := h.parseMultipartSingleImage(w, r, "image")
 	if err != nil {
@@ -166,11 +196,9 @@ func (h *APIHandler) HandleVerify(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	userID := strings.TrimSpace(r.FormValue("user_id"))
-	if userID == "" {
-		writeError(w, http.StatusBadRequest, reqID, "INVALID_REQUEST", "Form field 'user_id' is required")
-		return
-	}
+	// Anti-impersonation: selalu gunakan identitas dari token JWT, abaikan user_id dari form
+	userID := claims.UserID
+	isAdmin := strings.EqualFold(claims.Role, "ADMIN")
 
 	checkType := strings.ToUpper(strings.TrimSpace(r.FormValue("check_type")))
 	if checkType == "" {
@@ -184,23 +212,84 @@ func (h *APIHandler) HandleVerify(w http.ResponseWriter, r *http.Request) {
 		"check_type": checkType,
 	}
 
-	if ok, val, err := parseOptionalFloat(r.FormValue("threshold")); err != nil {
-		writeError(w, http.StatusBadRequest, reqID, "INVALID_REQUEST", "Invalid float for 'threshold'")
-		return
-	} else if ok {
-		header["threshold"] = val
-	}
-
-	if ok, val, err := parseOptionalInt(r.FormValue("cooldown_seconds")); err != nil || (ok && val < 0) {
-		writeError(w, http.StatusBadRequest, reqID, "INVALID_REQUEST", "Invalid integer for 'cooldown_seconds'")
-		return
-	} else if ok {
-		header["cooldown_seconds"] = val
-	}
-
 	if err := attachOptionalMetadata(r, header); err != nil {
 		writeError(w, http.StatusBadRequest, reqID, "INVALID_REQUEST", err.Error())
 		return
+	}
+
+	// Validasi Geofence langsung di Go SEBELUM meneruskan gambar ke Python (hemat CPU AI)
+	var extraMeta map[string]any
+	if existing, ok := header["extra_meta"].(map[string]any); ok {
+		extraMeta = existing
+	} else {
+		extraMeta = map[string]any{}
+	}
+
+	var distChecked bool
+	var distMeters float64
+	if h.geofence.Enabled {
+		lat, hasLat := header["latitude"].(float64)
+		lng, hasLng := header["longitude"].(float64)
+		if !hasLat || !hasLng {
+			writeError(w, http.StatusBadRequest, reqID, "LOCATION_REQUIRED", "Valid GPS latitude and longitude are required")
+			return
+		}
+		if err := ValidateCoords(lat, lng); err != nil {
+			writeError(w, http.StatusBadRequest, reqID, "INVALID_LOCATION", err.Error())
+			return
+		}
+		dist, inside := h.geofence.Validate(lat, lng)
+		if !inside {
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"success":         false,
+				"is_match":        false,
+				"request_id":      reqID,
+				"user_id":         userID,
+				"action":          checkType,
+				"status":          "OUT_OF_GEOFENCE",
+				"distance_meters": dist,
+				"allowed_radius":  h.geofence.RadiusMeters,
+				"message":         fmt.Sprintf("Posisi Anda %.1f m dari kantor (batas maks %.0f m)", dist, h.geofence.RadiusMeters),
+			})
+			return
+		}
+		distChecked = true
+		distMeters = dist
+		extraMeta["distance_meters"] = dist
+	} else if lat, hasLat := header["latitude"].(float64); hasLat {
+		if lng, hasLng := header["longitude"].(float64); hasLng {
+			if err := ValidateCoords(lat, lng); err != nil {
+				writeError(w, http.StatusBadRequest, reqID, "INVALID_LOCATION", err.Error())
+				return
+			}
+		}
+	}
+
+	// Evaluasi aturan jam kerja / shift
+	eval := h.schedule.Evaluate(checkType, h.nowFunc())
+	extraMeta["punctuality"] = eval.Punctuality
+	extraMeta["diff_minutes"] = eval.DiffMinutes
+	extraMeta["evaluated_at"] = eval.EvaluatedAt
+	header["extra_meta"] = extraMeta
+
+	// Anti-cheat: EMPLOYEE tidak diizinkan menurunkan threshold atau melewati cooldown
+	cooldownSec := h.schedule.DefaultCooldown
+	if isAdmin {
+		if ok, val, err := parseOptionalFloat(r.FormValue("threshold")); err != nil {
+			writeError(w, http.StatusBadRequest, reqID, "INVALID_REQUEST", "Invalid float for 'threshold'")
+			return
+		} else if ok {
+			header["threshold"] = val
+		}
+		if ok, val, err := parseOptionalInt(r.FormValue("cooldown_seconds")); err != nil || (ok && val < 0) {
+			writeError(w, http.StatusBadRequest, reqID, "INVALID_REQUEST", "Invalid integer for 'cooldown_seconds'")
+			return
+		} else if ok {
+			cooldownSec = val
+		}
+	}
+	if cooldownSec > 0 {
+		header["cooldown_seconds"] = cooldownSec
 	}
 
 	resp, err := h.client.Call(r.Context(), header, imgBytes)
@@ -209,10 +298,15 @@ func (h *APIHandler) HandleVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	resp["attendance_eval"] = eval
+	if distChecked {
+		resp["distance_meters"] = distMeters
+	}
+
 	writeJSON(w, mapVerifyHTTPStatus(resp), resp)
 }
 
-// HandleIdentify menangani mode opsional 1:N identification (kiosk / tanpa user_id).
+// HandleIdentify menangani mode opsional 1:N identification (ADMIN only).
 func (h *APIHandler) HandleIdentify(w http.ResponseWriter, r *http.Request) {
 	reqID := RequestIDFromContext(r.Context())
 
@@ -259,7 +353,7 @@ func (h *APIHandler) HandleIdentify(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, mapIdentifyHTTPStatus(resp), resp)
 }
 
-// HandleGetProfile mengambil metadata profil wajah user_id tertentu.
+// HandleGetProfile mengambil metadata profil wajah user_id tertentu (ADMIN only).
 func (h *APIHandler) HandleGetProfile(w http.ResponseWriter, r *http.Request) {
 	reqID := RequestIDFromContext(r.Context())
 	userID := strings.TrimSpace(r.PathValue("user_id"))
@@ -286,7 +380,7 @@ func (h *APIHandler) HandleGetProfile(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// HandleDeleteProfile menonaktifkan profil (soft delete default) atau menghapus permanen (?hard=true).
+// HandleDeleteProfile menonaktifkan profil (soft delete default) atau menghapus permanen (?hard=true) (ADMIN only).
 func (h *APIHandler) HandleDeleteProfile(w http.ResponseWriter, r *http.Request) {
 	reqID := RequestIDFromContext(r.Context())
 	userID := strings.TrimSpace(r.PathValue("user_id"))
@@ -321,7 +415,38 @@ func (h *APIHandler) HandleDeleteProfile(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// HandleGetLogs mengambil riwayat log absensi dan audit biometrik.
+// HandleGetMyLogs mengambil riwayat log absensi milik user yang sedang login (terkunci ke JWT).
+func (h *APIHandler) HandleGetMyLogs(w http.ResponseWriter, r *http.Request) {
+	reqID := RequestIDFromContext(r.Context())
+	claims, ok := ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, reqID, "UNAUTHORIZED", "Missing auth context")
+		return
+	}
+
+	limit := 50
+	if ok, val, err := parseOptionalInt(r.URL.Query().Get("limit")); err != nil || (ok && (val < 1 || val > 200)) {
+		writeError(w, http.StatusBadRequest, reqID, "INVALID_REQUEST", "Query param 'limit' must be between 1 and 200")
+		return
+	} else if ok {
+		limit = val
+	}
+
+	resp, err := h.client.Call(r.Context(), map[string]any{
+		"action":     "get_logs",
+		"request_id": reqID,
+		"user_id":    claims.UserID,
+		"limit":      limit,
+	})
+	if err != nil {
+		h.handleWorkerError(w, reqID, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// HandleGetLogs mengambil riwayat log absensi dan audit biometrik semua karyawan (ADMIN only).
 func (h *APIHandler) HandleGetLogs(w http.ResponseWriter, r *http.Request) {
 	reqID := RequestIDFromContext(r.Context())
 	q := r.URL.Query()

@@ -174,6 +174,10 @@ class AttendanceWorker:
             return self._handle_delete_profile(header)
         elif action == "get_logs":
             return self._handle_get_logs(header)
+        elif action == "create_account":
+            return self._handle_create_acc(header)
+        elif action == "get_account":
+            return self._handle_get_acc(header)
         else:
             return {
                 "success": False,
@@ -767,6 +771,77 @@ class AttendanceWorker:
             "success": True,
             "count": len(logs),
             "logs": logs,
+            "worker_id": self.worker_id,
+        }
+
+    def _handle_create_acc(self, header: Dict[str, Any]) -> Dict[str, Any]:
+        user_id = str(header.get("user_id", "")).strip()
+        full_name = str(header.get("full_name", "")).strip()
+        password_hash = str(header.get("password_hash", "")).strip()
+        role = str(header.get("role", "EMPLOYEE")).upper().strip()
+
+        if not user_id or not password_hash:
+            return {
+                "success": False,
+                "status": "INVALID_REQUEST",
+                "message": "user_id dan password_hash wajib diisi",
+                "worker_id": self.worker_id,
+            }
+        account = self.db.create_acc(
+            user_id=user_id,
+            password_hash=password_hash,
+            full_name=full_name,
+            role=role,
+        )
+        if account is None:
+            return {
+                "success": False,
+                "status": "ACCOUNT_EXISTS",
+                "user_id": user_id,
+                "message": f"Akun '{user_id}' sudah didaftarkan",
+                "worker_id": self.worker_id,
+            }
+        return {
+            "success": True,
+            "status": "CREATED",
+            "account": {
+                "user_id": account.user_id,
+                "full_name": account.full_name,
+                "role": account.role,
+                "is_active": account.is_active,
+                "created_at": account.created_at,
+            },
+            "worker_id": self.worker_id,
+        }
+
+    def _handle_get_acc(self, header: Dict[str, Any]) -> Dict[str, Any]:
+        user_id = str(header.get("user_id", "")).strip()
+        if not user_id:
+            return {
+                "success": False,
+                "status": "INVALID_REQUEST",
+                "message": "user_id wajib diisi",
+                "worker_id": self.worker_id,
+            }
+        account = self.db.get_acc(user_id)
+        if account is None:
+            return {
+                "success": True,
+                "exists": False,
+                "user_id": user_id,
+                "worker_id": self.worker_id,
+            }
+        return {
+            "success": True,
+            "exists": True,
+            "account": {
+                "user_id": account.user_id,
+                "full_name": account.full_name,
+                "password_hash": account.password_hash,
+                "role": account.role,
+                "is_active": account.is_active,
+                "created_at": account.created_at,
+            },
             "worker_id": self.worker_id,
         }
 

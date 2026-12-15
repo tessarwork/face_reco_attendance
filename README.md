@@ -5,121 +5,173 @@
 ![ONNX Runtime](https://img.shields.io/badge/ONNX_Runtime-CPU_Optimized-005CED?logo=onnx&logoColor=white)
 ![ZeroMQ](https://img.shields.io/badge/IPC-ZeroMQ_(ROUTER%2FDEALER)-DF0000?logo=zeromq&logoColor=white)
 ![SQLite WAL](https://img.shields.io/badge/Database-SQLite_WAL_Mode-003B57?logo=sqlite&logoColor=white)
+![JWT Auth](https://img.shields.io/badge/Security-JWT_HS256_%2B_Bcrypt_%2B_RBAC-4B32C3)
 ![InsightFace](https://img.shields.io/badge/Models-SCRFD_500M_%2B_ArcFace_MBF-2EA44F)
 
-A lightweight, **polyglot decoupled microservices Face Recognition AI Engine** built for mobile/edge attendance systems running on **resource-constrained CPU-only environments**—without requiring GPUs or external message brokers (such as Redis or RabbitMQ).
+A standalone, **polyglot decoupled microservices Face Recognition Attendance System** engineered for **resource-constrained CPU-only environments**—requiring **no GPU** and **no external message broker** (such as Redis or RabbitMQ).
 
-The system combines a **Go Edge REST API Gateway** (`8.25 MB` idle RAM, single compiled binary) with a **Python + ONNX Runtime AI Backend** linked via **ZeroMQ binary IPC**. By isolating the **API Controller**, **Load-Balancing Broker**, **Stateless Business Workers**, **SQLite WAL Persistence**, and **Singleton Inference Daemon**, neural network weights are loaded into memory **only once** while supporting concurrent check-ins reliably.
+The architecture pairs an ultra-lightweight **Go Edge REST API Backend** (`8.11 MB` idle RAM, single `11 MB` binary) handling **JWT Auth, RBAC, Haversine GPS Geofencing, and Work-Schedule Rules** with a **Python + ONNX Runtime Biometric Engine** connected via **ZeroMQ binary IPC**. Because the Inference Engine runs as a dedicated singleton daemon, ONNX model weights are loaded into RAM **only once**, while stateless workers scale horizontally to handle concurrent check-ins.
 
 ---
 
 ## Key Engineering Highlights
 
-* **Ultra-Lightweight Go Edge Gateway (`8.25 MB` Idle RAM):** Built in pure Go (`controller/`) using the standard library `net/http` router (zero web framework bloat) and pure-Go `github.com/go-zeromq/zmq4` (no CGO). Handles edge input validation (5 MB upload cap via `MaxBytesReader`, single-file enforcement, JPEG/PNG/WebP magic-byte verification), `X-Request-ID` tracing propagation, and bounded ZeroMQ connection pooling (`14.18 MB` RSS under concurrent load in an `11 MB` binary).
-* **Zero Model Duplication (~16 MB Model Footprint):** Face detection (`SCRFD-500M`) and recognition (`MobileFaceNet @ WebFace600K`) run inside a single *singleton daemon* (`server_face_engine.py`), preventing the multi-fold RAM duplication common in multi-worker Python web servers.
-* **Sub-30 ms CPU Inference:** Dynamic `320x320` SCRFD detection + 5-point geometric alignment (`estimateAffinePartial2D` to a $112 \times 112$ canonical template) + 512-d $L_2$-normalized embedding extraction runs at **26.0 ms mean latency** on CPU.
-* **High-Throughput ZeroMQ Binary IPC & Lazy Pirate Recovery:** Transfers raw image bytes directly over multipart ZeroMQ frames without Base64 encoding overhead. Both the Go `ZMQPool` and Python `FaceEngineClient` implement **Lazy Pirate** timeout recovery (immediately closing and recreating broken/timed-out sockets with zero goroutine leaks).
-* **Horizontal Worker Scaling & SQLite WAL Sync:** Supports spawning multiple parallel `worker.py` processes behind a lightweight `ROUTER` $\leftrightarrow$ `DEALER` proxy (`broker.py`). Backed by **SQLite WAL Mode** and a **Read-Through Vector Cache** validated via `updated_at` timestamps for instant cross-worker consistency without write-lock contention.
+* **Standalone Go Backend (`8.11 MB` Idle RAM):** Built on Go's standard library `net/http` router (zero web framework overhead) and pure-Go `github.com/go-zeromq/zmq4` (no CGO). Handles `bcrypt` + JWT HS256 authentication, strict RBAC (`ADMIN` vs `EMPLOYEE`), Haversine geofencing, shift punctuality evaluation, upload validation (5 MB `MaxBytesReader`, single-image enforcement, JPEG/PNG/WebP magic-byte inspection), and `X-Request-ID` distributed tracing.
+* **Anti-Impersonation & Anti-Cheat Edge Guards:** On `POST /api/v1/verify`, the employee's `user_id` is forcibly extracted from the verified JWT (ignoring any spoofed form field), non-admin callers cannot override `threshold` or `cooldown_seconds`, and out-of-radius GPS check-ins are rejected at the Go edge in **`0.50 ms`** (`HTTP 403 OUT_OF_GEOFENCE`) before touching Python/ONNX.
+* **Zero Model Duplication (~16 MB Model Footprint):** `SCRFD-500M` face detection and `MobileFaceNet @ WebFace600K` recognition run inside a single *singleton daemon* (`server_face_engine.py`), preventing multi-fold RAM duplication across concurrent HTTP/worker processes.
+* **Sub-30 ms CPU Inference:** Dynamic `320x320` SCRFD detection + 5-point similarity alignment (`estimateAffinePartial2D` to $112 \times 112$) + 512-d $L_2$-normalized embedding extraction runs at **`26.0 ms` mean latency** on CPU.
+* **High-Throughput ZeroMQ Binary IPC & Lazy Pirate Recovery:** Transfers raw image bytes directly over multipart ZeroMQ frames without Base64 overhead. Both the Go `ZMQPool` and Python `FaceEngineClient` implement **Lazy Pirate** timeout recovery (closing and re-dialing broken/timed-out sockets with zero goroutine leaks).
+* **Horizontal Worker Scaling & Single-Owner SQLite WAL:** Multiple parallel `worker.py` processes sit behind a `ROUTER` $\leftrightarrow$ `DEALER` broker (`broker.py`) sharing SQLite in **WAL Mode** with a **Read-Through Vector Cache** validated via `updated_at` timestamps.
 * **Two-Layer Biometric Enrollment Safeguards:**
-  * **Layer 1 (`ALREADY_ENROLLED`):** Prevents accidental or unauthorized overwrites of existing employee profiles unless an explicit `overwrite=true` flag is provided.
-  * **Layer 2 (`DUPLICATE_FACE`):** Performs a **1:N** cross-user similarity check during enrollment to stop the same face from being registered under multiple employee IDs.
-  * **Quality & Anti-Spam Gates:** Rejects `NO_FACE`, `MULTIPLE_FACES`, `FACE_TOO_SMALL`, and `LOW_CONFIDENCE` inputs, supports configurable `COOLDOWN` throttling, and records full audit trails in `attendance_logs`.
-* **Data-Driven Threshold Calibration (`evaluation_threshold.py`):** Evaluates the full pipeline on the **LFW** benchmark (10-fold CV, EER, FMR/FNMR curves, **2,000,000 extended impostor pairs** down to $\text{FMR} = 10^{-5}$, and **Open-Set 1:N** identification simulations).
+  * **Layer 1 (`ALREADY_ENROLLED`):** Rejects overwriting an existing profile unless an Admin explicitly passes `overwrite=true`.
+  * **Layer 2 (`DUPLICATE_FACE`):** Runs a **1:N** cross-user similarity check during enrollment so the same face cannot be registered under multiple employee IDs.
+* **Data-Driven Biometric Evaluation (`evaluation_threshold.py`):** Full LFW evaluation (10-fold CV, EER, **2,000,000 extended impostor pairs** down to $\text{FMR} = 10^{-5}$, and Open-Set 1:N simulations for $N = 100$ and $N = 500$).
 
 ---
 
-## System Architecture
+## ZeroMQ & Polyglot System Architecture
+
+### 1. Component Topology
 
 ```mermaid
 flowchart LR
-    EXT["📱 Mobile Client /<br/>☕ Java Middleware"]
+    EXT["📱 Mobile / Web Client"]
+    NGX["🌐 Nginx Reverse Proxy<br/>(TLS :443, Rate Limit, Static UI)"]
 
-    CTRL["🚀 Go REST Controller (controller/)<br/>net/http :8080 — 8.25 MB RSS<br/>Edge Validation + ZMQ Pool"]
-
-    subgraph ZMQ_Q["⚖️ Load-Balancing Broker (broker.py)"]
-        FE["Frontend<br/>ROUTER :5556"]
-        BE["Backend<br/>DEALER :5557"]
-        FE <--> BE
+    subgraph GO_EDGE["🚀 Go Backend Controller (controller/ — 127.0.0.1:8080)"]
+        AUTH["JWT HS256 + Bcrypt + RBAC<br/>(auth.go)"]
+        RULES["Haversine Geofence + Shift Rules<br/>(geofence.go / schedule.go)"]
+        POOL["Bounded ZMQ REQ Pool<br/>Lazy Dial + Lazy Pirate (zmq_pool.go)"]
+        AUTH --> RULES --> POOL
     end
 
-    subgraph WORKERS["⚙️ Python Worker Pool (worker.py)"]
-        W1["Worker #1<br/>Business Logic & Cache"]
-        W2["Worker #2<br/>Business Logic & Cache"]
+    subgraph ZMQ_BROKER["⚖️ ZeroMQ Load-Balancing Broker (broker.py)"]
+        FE["Frontend<br/>ZMQ ROUTER :5556"]
+        BE["Backend<br/>ZMQ DEALER :5557"]
+        FE <-->|"zmq.Poller Fair-Queue"| BE
+    end
+
+    subgraph PY_WORKERS["⚙️ Python Worker Pool (worker.py)"]
+        W1["Worker #1<br/>ZMQ REP + Logic"]
+        W2["Worker #2<br/>ZMQ REP + Logic"]
         WN["Worker #N<br/>..."]
     end
 
-    DB[("💾 SQLite WAL Mode<br/>absen.db (database.py)")]
-    INF["🧠 Inference Daemon (server_face_engine.py)<br/>ZeroMQ REP :5555 — Singleton ONNX (FaceEngine.py)"]
+    DB[("💾 SQLite WAL Mode<br/>absen.db (database.py)<br/>accounts | face_profiles | attendance_logs")]
 
-    EXT -->|"HTTP Multipart<br/>+ X-Request-ID"| CTRL
-    CTRL -->|"ZMQ REQ Pool (Lazy Pirate)<br/>[JSON Header, Raw Image Bytes]"| FE
-    BE -->|"Fair-Queue Distribution"| W1 & W2 & WN
-    W1 & W2 & WN <-->|"Read/Write Profiles & Audit Logs"| DB
-    W1 & W2 & WN <-->|"ZMQ REQ (Lazy Pirate)<br/>Extract 512-d Embedding"| INF
+    subgraph PY_AI["🧠 Singleton Inference Daemon (server_face_engine.py)"]
+        REP["ZMQ REP :5555"]
+        ONNX["FaceEngine.py (CPU ONNX)<br/>SCRFD-500M (320x320) -> 112x112 Align -> MobileFaceNet 512-d"]
+        REP --> ONNX
+    end
+
+    EXT -->|"HTTPS Multipart"| NGX
+    NGX -->|"HTTP Proxy"| AUTH
+    POOL -->|"Multipart REQ<br/>[JSON Header, Raw Image Bytes]"| FE
+    BE -->|"Round-Robin"| W1 & W2 & WN
+    W1 & W2 & WN <-->|"WAL + Read-Through Cache"| DB
+    W1 & W2 & WN <-->|"Multipart REQ (Lazy Pirate)<br/>Extract 512-d Vector"| REP
 ```
 
-### Separation of Concerns
+### 2. ZeroMQ Binary Request Lifecycle (`POST /api/v1/verify`)
 
-1. **`controller/` (Go Edge REST API Gateway):**
-   Public HTTP entry point for Java Middleware or mobile clients. Performs fast edge validation (multipart size limit, image magic-byte inspection, query/form parsing), propagates `X-Request-ID`, maps biometric outcomes to semantic HTTP status codes, and dispatches binary frames into a bounded ZeroMQ connection pool.
-2. **`broker.py` (Queue & Load Balancer):**
-   Lightweight `ROUTER` $\leftrightarrow$ `DEALER` proxy built on `zmq.Poller` to fair-queue incoming requests across any number of active `worker.py` instances.
-3. **`worker.py` (Business Logic & Verification Layer):**
-   Executes fast-fail user lookups, two-layer enrollment duplicate checks, **Cosine Similarity** matching (**1:1 `verify`** and optional **1:N `identify`**), anti-spam `COOLDOWN` checks, and audit logging.
-4. **`database.py` (Persistence & Read-Through Cache):**
-   Manages `face_profiles` and `attendance_logs` tables in SQLite configured with `journal_mode=WAL`, `synchronous=NORMAL`, and `busy_timeout=10000` ms.
-5. **`FaceEngine.py` & `server_face_engine.py` (Pure AI Layer):**
-   Handles only computer vision tasks: image decoding, SCRFD detection (`det_500m.onnx`), face quality checks (`NO_FACE`, `MULTIPLE_FACES`, `FACE_TOO_SMALL`, `LOW_CONFIDENCE`), 5-point similarity alignment ($112 \times 112$), and 512-d embedding extraction (`w600k_mbf.onnx`). Completely decoupled from HTTP, database, and business rules.
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Emp as 📱 Employee HP
+    participant Go as 🚀 Go Controller (:8080)
+    participant Brk as ⚖️ ZMQ Broker (:5556/:5557)
+    participant Wrk as ⚙️ Python Worker (REP)
+    participant DB as 💾 SQLite WAL
+    participant AI as 🧠 FaceEngine (REP :5555)
+
+    Emp->>Go: POST /api/v1/verify (Bearer JWT + GPS + Selfie)
+    Note over Go: 1. Verify JWT (stateless) & force user_id<br/>2. Validate JPEG/PNG magic bytes (<= 5 MB)<br/>3. Haversine Geofence (0.50 ms fast-fail if outside)<br/>4. Evaluate WIB Shift (ON_TIME / LATE)
+    Go->>Brk: ZMQ REQ Multipart [JSON Header, Raw Image Bytes]
+    Brk->>Wrk: ZMQ DEALER -> REP (Fair-Queue to idle worker)
+    Wrk->>DB: Lookup face_profile (Read-Through Cache) & Cooldown
+    Wrk->>AI: ZMQ REQ Multipart [input_size: 320x320, Raw Image Bytes]
+    Note over AI: SCRFD Detect -> 5-pt Align (112x112) -> MobileFaceNet
+    AI-->>Wrk: JSON {status: SUCCESS, det_score, embedding[512]}
+    Note over Wrk: Compute Cosine Similarity (1:1 dot product)
+    Wrk->>DB: INSERT attendance_logs (similarity, GPS, punctuality)
+    Wrk-->>Brk: JSON {is_match, status, similarity_score, log_id}
+    Brk-->>Go: Route reply back to exact REQ client
+    Go-->>Emp: HTTP 200 OK (+ distance_meters & attendance_eval)
+```
 
 ---
 
-## Models & Empirical Benchmarks
+## Model Benchmarks & Empirical Evaluation
 
-### ONNX Model Specifications (CPU Execution Provider)
+### 1. ONNX Model Specifications (CPU Execution Provider)
 
-| Component | Model / Architecture | Input Shape | File Size | Responsibility |
+| Component | Model File & Architecture | Input Shape | File Size | Output |
 | :--- | :--- | :--- | :---: | :--- |
-| **Face Detector** | `det_500m.onnx` (SCRFD-500M-BNKPS) | Dynamic `[1, 3, ?, ?]` (configured `320x320`) | ~2.5 MB | Bounding box + 5 facial landmarks |
-| **Face Recognizer** | `w600k_mbf.onnx` (MobileFaceNet @ WebFace600K) | Fixed `[1, 3, 112, 112]` | ~13.6 MB | 512-d $L_2$-normalized feature embedding |
+| **Face Detector** | `models/det_500m.onnx` (SCRFD-500M-BNKPS) | Dynamic `[1, 3, ?, ?]` (configured **`320x320`**) | **~2.5 MB** | Bounding box + score + 5 facial landmarks |
+| **Face Recognizer** | `models/w600k_mbf.onnx` (MobileFaceNet @ WebFace600K) | Fixed **`[1, 3, 112, 112]`** | **~13.6 MB** | 512-d $L_2$-normalized embedding vector |
+| **Total AI Model Footprint** | *Loaded once in `server_face_engine.py`* | — | **~16.1 MB** | — |
 
-### LFW Benchmark & Threshold Evaluation (`evaluation_threshold.py`)
+### 2. CPU Pipeline Latency Breakdown & Resolution Trade-off (`640x640` vs `320x320`)
+
+Measured directly on CPU (`sample_face.jpg`):
+
+| Pipeline Stage | `input_size=(640, 640)` | `input_size=(320, 320)` *(Production)* | Notes |
+| :--- | :---: | :---: | :--- |
+| 1. JPEG Image Decode | `2.27 ms` | `2.27 ms` | `cv2.imdecode` from raw bytes |
+| 2. SCRFD-500M Detection | `39.60 ms` | **`8.54 ms`** | **4.6x faster** detection for close-range selfies |
+| 3. 5-Point Alignment ($112 \times 112$) | `0.57 ms` | `0.57 ms` | `cv2.estimateAffinePartial2D` + `warpAffine` |
+| 4. MobileFaceNet Embedding (`512-d`) | `20.48 ms` | `20.48 ms` | ONNX Runtime CPU (`ORT_ENABLE_ALL`) |
+| **Total Engine Latency** | `62.93 ms` | **`31.87 ms`** | Embedding cosine similarity (`640` vs `320`): **`0.9733`** |
+
+### 3. LFW Verification Benchmark (`evaluation_threshold.py`)
 
 Evaluated across all **7,701 unique images** from the LFW `pairs.csv` protocol at `input_size=(320, 320)` on CPU:
 
-* **Detection & Latency:**
-  * **Detection Pass Rate:** `100.00%` (`0.00%` Failure-to-Acquire)
-  * **End-to-End Engine Latency:** Mean **`26.0 ms`** | Median (p50) **`25.5 ms`** | p95 **`27.9 ms`**
-* **Official LFW Protocol (6,000 Pairs — 10-Fold Cross-Validation):**
-  * **10-Fold CV Accuracy:** **`99.33% ± 0.32%`**
-  * **Equal Error Rate (EER):** **`0.77%`** (@ threshold `0.1738`)
-* **Extended Impostor Evaluation (3,000 Genuine vs. 2,000,000 Impostor Pairs):**
+* **Detection Pass Rate / FTA:** **`100.00%`** detected (`0.00%` Failure-to-Acquire across 7,701 images)
+* **Latency Distribution (CPU):** Mean **`26.0 ms`** | Median (p50) **`25.5 ms`** | p95 **`27.9 ms`**
+* **Official LFW 10-Fold CV (6,000 Pairs):** Accuracy **`99.33% ± 0.32%`** | Best Fold Threshold `0.2006 ± 0.0186`
+* **Equal Error Rate (EER):** **`0.77%`** (@ threshold `0.1738`)
 
-  | Target FMR (False Match Rate) | Optimal Threshold | Actual FMR | FNMR (False Non-Match) | TMR (True Match Rate) |
-  | :--- | :---: | :---: | :---: | :---: |
-  | `1e-3` (1 in 1,000) | `0.2271` | `0.0997%` | `0.97%` | **`99.03%`** |
-  | `1e-4` (1 in 10,000) | `0.2810` | `0.0100%` | `1.37%` | **`98.63%`** |
-  | `1e-5` (1 in 100,000) | `0.3386` | `0.0010%` | `2.33%` | **`97.67%`** |
+#### Extended Impostor Evaluation (3,000 Genuine vs. 2,000,000 Impostor Pairs)
 
-* **Open-Set 1:N Identification Simulation ($N = 100$ Employee Gallery):**
-  * **Rank-1 Accuracy:** **`100.00%`**
-  * **Target $\text{FPIR} \le 0.1\%$:** Threshold `0.3415` $\rightarrow$ Actual FPIR `0.0948%`, TPIR **`97.67%`**
+| Target FMR (False Match Rate) | Optimal Threshold | Actual FMR | FNMR (False Non-Match) | TMR (True Match Rate) |
+| :--- | :---: | :---: | :---: | :---: |
+| `1e-1` (1 in 10) | `0.0909` | `9.9867%` | `0.50%` | `99.50%` |
+| `1e-2` (1 in 100) | `0.1663` | `0.9983%` | `0.70%` | `99.30%` |
+| `1e-3` (1 in 1,000) | `0.2271` | `0.0997%` | `0.97%` | **`99.03%`** |
+| `1e-4` (1 in 10,000) | `0.2810` | `0.0100%` | `1.37%` | **`98.63%`** |
+| `1e-5` (1 in 100,000) | `0.3386` | `0.0010%` | `2.33%` | **`97.67%`** |
 
-### Polyglot End-to-End Performance & Memory Footprint
+### 4. Open-Set 1:N Identification Simulation (`evaluation_threshold.py`)
+
+Simulated to calibrate both optional kiosk `identify` mode and cross-user `DUPLICATE_FACE` checks during enrollment:
+
+| Gallery Size ($N$) | Rank-1 Accuracy | Threshold @ `FPIR <= 1.0%` | TPIR @ `1.0%` | Threshold @ `FPIR <= 0.1%` | Actual FPIR | TPIR @ `0.1%` |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **$N = 100$ employees** | **`100.00%`** | `0.2870` | **`100.00%`** | `0.3415` | `0.0948%` | **`97.67%`** |
+| **$N = 500$ employees** | **`99.72%`** | `0.3189` | **`98.60%`** | `0.3784` | `0.0978%` | **`96.54%`** |
+
+### 5. Polyglot System Memory Footprint & Live E2E Benchmarks
 
 Measured end-to-end across **1 Go Controller + 1 Python Broker + 2 Python Workers (SQLite WAL) + 1 Python ONNX FaceEngine** (`test_e2e_go.py` & `test_worker.py`):
 
-| Service | Stack | Actual Linux RSS (`VmRSS`) |
+| Service | Runtime Stack | Measured Linux RSS (`VmRSS`) |
 | :--- | :--- | :---: |
-| **API Controller (`absen-controller`)** | Go (`net/http` + `go-zeromq/zmq4`, `11 MB` binary) | **`8.25 MB`** idle / **`14.18 MB`** after load |
-| **Queue Broker (`broker.py`)** | Python + `pyzmq` (`ROUTER` $\leftrightarrow$ `DEALER`) | `19.96 MB` |
+| **Go Controller (`absen-controller`)** | Go (`net/http` + JWT/Bcrypt + Geofence + `go-zeromq/zmq4`, `11 MB` binary) | **`8.11 MB`** idle / **`11.91 MB`** post-verify / **`14.18 MB`** 8-way load |
+| **ZMQ Broker (`broker.py`)** | Python + `pyzmq` (`ROUTER` $\leftrightarrow$ `DEALER`) | `19.96 MB` |
 | **Worker (`worker.py`)** | Python + `pyzmq` + SQLite WAL | `32.79 MB` |
-| **Inference Engine (`server_face_engine.py`)** | Python + ONNX Runtime (`det_500m` + `w600k_mbf`) | `149.44 MB` *(singleton)* |
+| **Inference Engine (`server_face_engine.py`)** | Python + ONNX Runtime (`det_500m` + `w600k_mbf`) | `149.44 MB` *(loaded once)* |
 
-* **Full-Stack Health Check (`GET /health`):** **`1.36 ms`** round-trip (`Go -> Broker -> Worker -> FaceEngine -> Go`).
-* **8 Concurrent HTTP `POST /api/v1/verify` Requests:** Load-balanced across `worker-1` & `worker-2`, completing all 8 requests (`HTTP 200 MATCH`) in **`242.38 ms`** total wall-clock time (fastest request `33.6 ms`).
-* **Fast-Fail Paths:** Unregistered user (`USER_NOT_FOUND`) rejected in **`0.23 ms`**; anti-spam `COOLDOWN` rejected in **`0.16 ms`**; deactivated user (`HTTP 403 USER_INACTIVE`) rejected in **`1.27 ms`** over HTTP without touching the AI engine.
-* **Cross-User Duplicate Prevention (`DUPLICATE_FACE`):** Duplicate face under another ID rejected with `HTTP 409 Conflict` in **`29.45 ms`** with `conflict_user_id` reported.
-* **Go Unit Tests (`go test -v -race ./...`):** 16/16 handler & validation subtests passing with the Go race detector enabled.
+| Live End-to-End Operation | HTTP Status | Observed Latency | Notes |
+| :--- | :---: | :---: | :--- |
+| RBAC Denial (`EMPLOYEE` $\rightarrow$ `GET /api/v1/logs`) | `403 FORBIDDEN` | **`0.08 ms`** | Rejected in Go edge (zero ZMQ call) |
+| Geofence Denial (`1,245 m` outside `100 m` radius) | `403 OUT_OF_GEOFENCE` | **`0.50 ms`** | Rejected in Go edge (zero ONNX call) |
+| Full-Stack Health Check (`GET /health`) | `200 UP` | **`1.18 ms`** | `Go -> Broker -> Worker -> FaceEngine -> Go` |
+| Anti-Spam Cooldown (`POST /api/v1/verify` repeat tap) | `429 COOLDOWN` | **`2.10 ms`** | Enforced even if client sends `cooldown_seconds=0` |
+| Valid 1:1 Check-In (`POST /api/v1/verify` inside radius) | `200 MATCH` | **`29.64 ms`** | JWT + Geofence + Shift + ZMQ + ONNX + SQLite log |
+| Duplicate Face Enrollment (`EMP-002` using `EMP-001` face) | `409 DUPLICATE_FACE` | **`29.45 ms`** | Cross-user 1:N check reports `conflict_user_id` |
+| 8 Concurrent HTTP Check-Ins (across 2 Python Workers) | `200 MATCH` (8/8) | **`242.38 ms`** total | Wall-clock time for all 8 parallel uploads |
 
 ---
 
@@ -127,19 +179,22 @@ Measured end-to-end across **1 Go Controller + 1 Python Broker + 2 Python Worker
 
 ```text
 face_reco_attendance/
-├── controller/                 # Ultra-lightweight Go REST API Gateway (net/http + Pure-Go ZMQ)
-│   ├── go.mod                  # Go module definition (zero web framework dependencies)
+├── controller/                 # Standalone Go Backend & Edge API Gateway (net/http + Pure-Go ZMQ)
+│   ├── go.mod                  # Minimal deps: go-zeromq/zmq4, golang-jwt/jwt/v5, x/crypto/bcrypt
 │   ├── go.sum
-│   ├── main.go                 # Entrypoint, CLI/Env config, HTTP server & graceful shutdown
-│   ├── zmq_pool.go             # Concurrent-safe ZeroMQ REQ pool + Lazy Pirate recovery
+│   ├── main.go                 # Entrypoint, CLI/Env config, --seed-admin, graceful shutdown
+│   ├── auth.go                 # JWT HS256, Bcrypt, RequireAuth/RequireRole RBAC, Login & CreateUser
+│   ├── geofence.go             # Haversine distance calculator & coordinate bounds validator
+│   ├── schedule.go             # WIB work-schedule evaluation (ON_TIME / LATE / EARLY_LEAVE)
+│   ├── zmq_pool.go             # Concurrent-safe ZeroMQ REQ pool + Lazy Pirate timeout recovery
 │   ├── handlers.go             # REST handlers, edge image validation & HTTP status mapping
 │   ├── middleware.go           # X-Request-ID tracing, slog access logging, panic recovery, CORS
-│   └── controller_test.go      # Unit tests with mock WorkerClient (race-tested)
+│   └── controller_test.go      # Unit tests (Auth, RBAC, Geofence, Schedule, Handlers — race-tested)
 ├── FaceEngine.py               # Core inference class (SCRFD detection, alignment, MobileFaceNet)
 ├── server_face_engine.py       # ZeroMQ REP singleton daemon wrapping FaceEngine
 ├── broker.py                   # ZeroMQ ROUTER <-> DEALER load-balancing proxy
-├── worker.py                   # AttendanceWorker daemon (verification, enroll safeguards, cooldown)
-├── database.py                 # SQLite WAL repository & read-through vector cache
+├── worker.py                   # AttendanceWorker daemon (verification, enroll safeguards, accounts)
+├── database.py                 # SQLite WAL repository (accounts, face_profiles, attendance_logs)
 ├── evaluation_threshold.py     # Benchmark & threshold calibration (LFW 10-fold CV, 2M impostors, 1:N)
 ├── requirements.txt            # Python dependencies
 ├── utilities/
@@ -155,52 +210,33 @@ face_reco_attendance/
 
 ---
 
-## REST API Reference (Go Controller `:8080`)
+## REST API Reference (Go Controller `127.0.0.1:8080`)
 
-All responses include `X-Request-ID` (propagated from the caller's header if provided, or auto-generated). Image upload endpoints accept `multipart/form-data` with a single `image` file (`image/jpeg`, `image/png`, or `image/webp`, max `5 MB` by default).
+All responses include `X-Request-ID`. Image upload endpoints accept `multipart/form-data` with a single `image` file (`image/jpeg`, `image/png`, or `image/webp`, max `5 MB` by default).
 
-| Method & Endpoint | Parameters | Semantic HTTP Status Mapping |
-| :--- | :--- | :--- |
-| `GET /health` | — | `200 UP`, `503 DEGRADED / DOWN` |
-| `POST /api/v1/enroll` | Form: `image` *(required)*, `user_id` *(required)*, `full_name`, `overwrite`, `check_duplicate`, `duplicate_threshold`, `latitude`, `longitude`, `device_info`, `extra_meta` | `201 Created` (`200 OK` if overwritten), `409 Conflict` (`ALREADY_ENROLLED` / `DUPLICATE_FACE`), `422` (`NO_FACE` / `MULTIPLE_FACES` / `FACE_TOO_SMALL`), `415` (non-image), `413` (>5 MB) |
-| `POST /api/v1/verify` | Form: `image` *(required)*, `user_id` *(required)*, `check_type` (`CHECK_IN`/`CHECK_OUT`), `threshold`, `cooldown_seconds`, `latitude`, `longitude`, `device_info`, `extra_meta` | `200 OK` (`MATCH` / `MISMATCH`), `404` (`USER_NOT_FOUND`), `403` (`USER_INACTIVE`), `429` (`COOLDOWN`), `422` (face quality error), `504` (timeout) |
-| `POST /api/v1/identify` | Form: `image` *(required)*, `check_type`, `threshold`, optional metadata | `200 OK` (`MATCH` / `UNKNOWN`), `404` (`NO_PROFILES`), `422` (face quality error) |
-| `GET /api/v1/profiles/{user_id}` | Path: `user_id` | `200 OK` (profile metadata), `404 Not Found` |
-| `DELETE /api/v1/profiles/{user_id}` | Path: `user_id`, Query: `?hard=true` *(default: soft deactivate)* | `200 OK` (`DEACTIVATED` / `DELETED`), `404 Not Found` |
-| `GET /api/v1/logs` | Query: `?user_id=...&limit=50` (`1`–`500`) | `200 OK`, `400 Bad Request` |
-
-### Quick `curl` Examples
-
-```bash
-# 1. End-to-end health check
-curl -i http://localhost:8080/health
-
-# 2. Enroll employee face (single photo, 2-layer duplicate protection enabled)
-curl -X POST http://localhost:8080/api/v1/enroll \
-  -H "X-Request-ID: java-enroll-001" \
-  -F "user_id=EMP-001" \
-  -F "full_name=Budi Santoso" \
-  -F "image=@employee_photo.jpg"
-
-# 3. 1:1 Attendance check-in verification
-curl -X POST http://localhost:8080/api/v1/verify \
-  -H "X-Request-ID: java-checkin-001" \
-  -F "user_id=EMP-001" \
-  -F "check_type=CHECK_IN" \
-  -F "latitude=-6.2088" \
-  -F "longitude=106.8456" \
-  -F "device_info=Android-14" \
-  -F "image=@selfie.jpg"
-```
+| Method & Endpoint | Access Role | Parameters | Semantic HTTP Status Mapping |
+| :--- | :---: | :--- | :--- |
+| `GET /health` | Public | — | `200 UP`, `503 DEGRADED / DOWN` |
+| `POST /api/v1/auth/login` | Public | JSON: `user_id`, `password` | `200 OK` (JWT), `401 INVALID_CREDENTIALS`, `403 ACCOUNT_INACTIVE` |
+| `POST /api/v1/verify` | Auth (`EMPLOYEE` / `ADMIN`) | Form: `image` *(required)*, `check_type`, `latitude`, `longitude`, `device_info` *(note: `user_id` forced from JWT)* | `200 OK` (`MATCH` / `MISMATCH` + `attendance_eval`), `403` (`OUT_OF_GEOFENCE` / `USER_INACTIVE`), `404` (`USER_NOT_FOUND`), `429` (`COOLDOWN`), `422` (face quality) |
+| `GET /api/v1/logs/me` | Auth (`EMPLOYEE` / `ADMIN`) | Query: `?limit=50` (`1`–`200`) | `200 OK` (locked strictly to JWT owner) |
+| `POST /api/v1/admin/users` | **`ADMIN`** | JSON: `user_id`, `full_name`, `password`, `role` | `201 Created`, `409 ACCOUNT_EXISTS`, `403 FORBIDDEN` |
+| `POST /api/v1/enroll` | **`ADMIN`** | Form: `image` *(required)*, `user_id` *(required)*, `full_name`, `overwrite`, `check_duplicate`, `duplicate_threshold` | `201 Created` (`200` if overwrite), `409` (`ALREADY_ENROLLED` / `DUPLICATE_FACE`), `422` (face quality), `415` (non-image), `413` (>5 MB) |
+| `POST /api/v1/identify` | **`ADMIN`** | Form: `image` *(required)*, `check_type`, `threshold` | `200 OK` (`MATCH` / `UNKNOWN`), `404` (`NO_PROFILES`), `422` (face quality) |
+| `GET /api/v1/profiles/{user_id}` | **`ADMIN`** | Path: `user_id` | `200 OK` (profile metadata), `404 Not Found` |
+| `DELETE /api/v1/profiles/{user_id}` | **`ADMIN`** | Path: `user_id`, Query: `?hard=true` *(default: soft deactivate)* | `200 OK` (`DEACTIVATED` / `DELETED`), `404 Not Found` |
+| `GET /api/v1/logs` | **`ADMIN`** | Query: `?user_id=...&limit=50` (`1`–`500`) | `200 OK`, `400 Bad Request` |
 
 ---
 
-## Database Schema (`absen.db`)
+## Database Schema (`absen.db` — SQLite WAL Mode)
 
-1. **`face_profiles`**:
+1. **`accounts`**:
+   * `user_id` *(TEXT PK)*, `full_name` *(TEXT)*, `password_hash` *(TEXT — bcrypt hashed by Go)*, `role` *(TEXT — `ADMIN` / `EMPLOYEE`)*, `is_active` *(INTEGER)*, `created_at` *(TEXT)*, `updated_at` *(TEXT)*
+2. **`face_profiles`**:
    * `user_id` *(TEXT PK)*, `full_name` *(TEXT)*, `embedding` *(BLOB — 512 float32 / 2048 bytes)*, `is_active` *(INTEGER)*, `created_at` *(TEXT)*, `updated_at` *(TEXT)*
-2. **`attendance_logs`**:
-   * `id` *(INTEGER PK)*, `request_id` *(TEXT)*, `user_id` *(TEXT)*, `action` *(TEXT)*, `status` *(TEXT)*, `similarity_score` *(REAL)*, `threshold_used` *(REAL)*, `det_score` *(REAL)*, `latency_ms` *(REAL)*, `latitude` *(REAL)*, `longitude` *(REAL)*, `device_info` *(TEXT)*, `snapshot_path` *(TEXT)*, `extra_meta` *(TEXT JSON)*, `created_at` *(TEXT)*
+3. **`attendance_logs`**:
+   * `id` *(INTEGER PK)*, `request_id` *(TEXT)*, `user_id` *(TEXT)*, `action` *(TEXT)*, `status` *(TEXT)*, `similarity_score` *(REAL)*, `threshold_used` *(REAL)*, `det_score` *(REAL)*, `latency_ms` *(REAL)*, `latitude` *(REAL)*, `longitude` *(REAL)*, `device_info` *(TEXT)*, `snapshot_path` *(TEXT)*, `extra_meta` *(TEXT JSON — includes `distance_meters`, `punctuality`, `diff_minutes`, `conflict_user_id`)*, `created_at` *(TEXT)*
 
 ---
 
@@ -217,7 +253,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-# Build Go REST API Controller (produces single ~11 MB binary)
+# Build Go Backend Controller (single ~11 MB binary, pure Go without CGO)
 cd controller
 go build -o absen-controller .
 cd ..
@@ -240,22 +276,60 @@ python server_face_engine.py --port 5555
 # Terminal 2: ZeroMQ Load-Balancing Broker
 python broker.py --frontend tcp://0.0.0.0:5556 --backend tcp://0.0.0.0:5557
 
-# Terminal 3: Python Worker #1 (tune thresholds based on LFW calibration above)
+# Terminal 3: Python Worker #1 (thresholds calibrated from LFW evaluation)
 python worker.py --worker-id worker-1 --db absen.db --threshold 0.35 --duplicate-threshold 0.50
 
 # Terminal 4 (Optional): Python Worker #2 for higher concurrency
 python worker.py --worker-id worker-2 --db absen.db --threshold 0.35 --duplicate-threshold 0.50
 
-# Terminal 5: Go REST API Controller (supports env vars ADDR, BROKER_ADDR, ZMQ_POOL_SIZE, etc.)
-./controller/absen-controller --addr :8080 --broker tcp://127.0.0.1:5556 --zmq-pool 8
+# Step A (One-time): Seed the first ADMIN account
+./controller/absen-controller --seed-admin \
+  --broker tcp://127.0.0.1:5556 \
+  --admin-id ADMIN-001 --admin-name "HR Admin" --admin-pass "adminpass123"
+
+# Terminal 5: Go Backend Controller (binds to 127.0.0.1:8080 behind Nginx)
+JWT_SECRET="replace-with-a-random-secret-key-min-32-chars" \
+./controller/absen-controller \
+  --addr 127.0.0.1:8080 \
+  --broker tcp://127.0.0.1:5556 \
+  --zmq-pool 8 \
+  --geofence-enabled \
+  --office-lat -6.2088 --office-lng 106.8456 --office-radius 100 \
+  --work-start 08:00 --work-end 17:00 --default-cooldown 60
 ```
 
-> **Threshold Configuration Note:** In `worker.py`, the CLI defaults for `--threshold` and `--duplicate-threshold` are `0.45` and `0.50` respectively (while the `AttendanceWorker` class constructor defaults are `0.60` and `0.80`). Based on the LFW evaluation metrics above, you can tune these values via CLI flags or override them per request to match your mobile camera conditions.
-
-### 3. Testing & Evaluation
+### 3. Quick `curl` Walkthrough
 
 ```bash
-# Run Go Controller unit tests with race detector
+# 1. Login as ADMIN -> obtain Bearer JWT
+ADMIN_TOKEN=$(curl -s -X POST http://127.0.0.1:8080/api/v1/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"user_id":"ADMIN-001","password":"adminpass123"}' | jq -r .access_token)
+
+# 2. Create employee account & enroll face (ADMIN)
+curl -X POST http://127.0.0.1:8080/api/v1/admin/users \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"user_id":"EMP-001","full_name":"Budi Santoso","password":"userpass123","role":"EMPLOYEE"}'
+
+curl -X POST http://127.0.0.1:8080/api/v1/enroll \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -F "user_id=EMP-001" -F "full_name=Budi Santoso" -F "image=@employee.jpg"
+
+# 3. Login as EMPLOYEE & check in with GPS + selfie
+EMP_TOKEN=$(curl -s -X POST http://127.0.0.1:8080/api/v1/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{"user_id":"EMP-001","password":"userpass123"}' | jq -r .access_token)
+
+curl -X POST http://127.0.0.1:8080/api/v1/verify \
+  -H "Authorization: Bearer $EMP_TOKEN" \
+  -F "check_type=CHECK_IN" -F "latitude=-6.2088" -F "longitude=106.8456" \
+  -F "device_info=Android-14" -F "image=@selfie.jpg"
+```
+
+### 4. Testing & Evaluation
+
+```bash
+# Run Go unit tests with race detector (Auth, RBAC, Geofence, Schedule, Handlers)
 (cd controller && go test -v -race ./...)
 
 # Run standalone FaceEngine smoke test
@@ -274,13 +348,15 @@ python test_e2e_go.py
 
 ## Internal Worker ZeroMQ Protocol Reference (JSON + Multipart Bytes)
 
-The Go Controller (or any ZeroMQ client) sends multipart messages to the Broker (`tcp://127.0.0.1:5556`) structured as `[header_json_bytes, image_bytes (optional)]`:
+Clients send multipart frames to the Broker (`tcp://127.0.0.1:5556`) structured as `[header_json_bytes, image_bytes (optional)]`:
 
 | Action | Key Header Fields | Image Frames | Description |
 | :--- | :--- | :---: | :--- |
 | `ping` | `{"action": "ping"}` | - | Health check for Worker & downstream `server_face_engine` |
+| `create_account` | `{"action": "create_account", "user_id": "...", "password_hash": "$2a$...", "role": "EMPLOYEE"}` | - | Stores bcrypt-hashed account in `accounts` table |
+| `get_account` | `{"action": "get_account", "user_id": "..."}` | - | Retrieves account metadata & bcrypt hash for Go login verification |
 | `enroll` | `{"action": "enroll", "user_id": "EMP-001", "full_name": "...", "overwrite": false}` | **1 photo** required | Enrolls face with `ALREADY_ENROLLED` & `DUPLICATE_FACE` protection |
-| `verify` | `{"action": "verify", "user_id": "EMP-001", "check_type": "CHECK_IN", "threshold": 0.45, "cooldown_seconds": 0}` | **1 photo** required | 1:1 attendance verification + writes audit record to `attendance_logs` |
+| `verify` | `{"action": "verify", "user_id": "EMP-001", "check_type": "CHECK_IN", "cooldown_seconds": 60}` | **1 photo** required | 1:1 attendance verification + writes audit record to `attendance_logs` |
 | `identify` | `{"action": "identify", "threshold": 0.45}` | **1 photo** required | Optional 1:N identification against all active profiles |
 | `get_profile` | `{"action": "get_profile", "user_id": "EMP-001"}` | - | Retrieves enrollment status & metadata for a user |
 | `deactivate_profile` | `{"action": "deactivate_profile", "user_id": "EMP-001"}` | - | Soft-deletes a profile while preserving attendance logs |
@@ -291,6 +367,9 @@ The Go Controller (or any ZeroMQ client) sends multipart messages to the Broker 
 
 ## Roadmap
 
-* [x] **REST API Controller (`controller/`):** Implemented as an ultra-lightweight **Go (`net/http` + pure-Go ZeroMQ)** edge gateway (`8.25 MB` idle RSS) with connection pooling, input validation, and distributed tracing.
-* [ ] **Anti-Spoofing / Liveness Detection:** Lightweight presentation-attack detection (preventing phone screen / printed photo spoofing) prior to embedding extraction.
-* [ ] **Containerization:** `Dockerfile` and `docker-compose.yml` definitions for reproducible multi-service deployment.
+* [x] **Go REST API Controller (`controller/`):** Lightweight `net/http` + pure-Go ZeroMQ gateway (`8.11 MB` idle RSS) with bounded connection pooling, image edge validation, and `X-Request-ID` tracing.
+* [x] **Standalone Auth, Geofencing & Shift Engine:** JWT HS256 + `bcrypt` authentication, RBAC (`ADMIN`/`EMPLOYEE`), anti-impersonation/anti-cheat enforcement, Haversine GPS geofencing, and WIB work-schedule rules.
+* [ ] **Nginx Reverse Proxy & HTTPS Setup:** TLS termination (Let's Encrypt / local cert), IP rate limiting, and static mobile web serving.
+* [ ] **Lightweight Mobile Web UI (`frontend/`):** HTML5 camera (`getUserMedia`) + GPS check-in interface and Admin enrollment dashboard.
+* [ ] **Anti-Spoofing / Liveness Detection:** Presentation-attack detection (preventing phone screen / printed photo spoofing) prior to embedding extraction.
+* [ ] **Containerization & Process Management:** `systemd` unit files / `docker-compose.yml` for automated multi-service startup.

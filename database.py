@@ -30,6 +30,15 @@ class FaceProfile:
     created_at: str
     updated_at: str
 
+@dataclass
+class UserAccount:
+    user_id: str
+    full_name: str
+    password_hash: str
+    role: str  # "ADMIN" atau "EMPLOYEE"
+    is_active: bool
+    created_at: str
+    updated_at: str
 
 class AttendanceDB:
     """
@@ -110,6 +119,19 @@ class AttendanceDB:
             self.conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_logs_req_id "
                 "ON attendance_logs(request_id);"
+            )
+            self.conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS accounts (
+                    user_id TEXT PRIMARY KEY,
+                    full_name TEXT DEFAULT '',
+                    password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'EMPLOYEE',
+                    is_active INTEGER DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
             )
 
     def upsert_profile(
@@ -362,3 +384,66 @@ class AttendanceDB:
         if self.conn:
             self.conn.close()
             self.conn = None
+
+
+    def create_acc(
+        self,
+        user_id: str, 
+        password_hash: str,
+        full_name: str = "",
+        role: str = "EMPLOYEE",
+    ) -> Optional[UserAccount]: 
+        """membuat akun baru. Mengembalikan None jika user_id sudah ada"""
+        now = _now_iso()
+        role_norm = role.upper().strip()
+        if role_norm not in ("ADMIN", "EMPLOYEE"): 
+            role_norm = "EMPLOYEE"
+
+        try: 
+            with self.conn: 
+                self.conn.execute(
+                    """
+                    INSERT INTO accounts (
+                        user_id, full_name, password_hash, role,
+                        is_active, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, 1, ?, ?)
+                    """,
+                    (user_id, full_name, password_hash, role_norm, now, now),
+                )
+        except sqlite3.IntegrityError: 
+            return None
+        
+        return self.get_acc(user_id)
+
+    def get_acc(self, user_id: str) -> Optional[UserAccount]:
+        """ mengambil data akun untuk verifikasi login """
+        row  = self.conn.execute(
+            """
+            SELECT user_id, full_name, password_hash, role, 
+                   is_active, created_at, updated_at
+            FROM accounts
+            WHERE user_id = ?
+
+            """, 
+            (user_id,),
+        ).fetchone()
+
+        if row is None:
+            return None
+        
+        return UserAccount(
+            user_id=row["user_id"],
+            full_name=row["full_name"] or "",
+            password_hash=row["password_hash"],
+            role=row["role"],
+            is_active=bool(row["is_active"]),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+            
+
+
+
+    

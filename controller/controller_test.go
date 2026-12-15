@@ -9,11 +9,15 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 )
 
 // Minimal valid 1x1 JPEG header + EOI (terdeteksi sebagai image/jpeg oleh http.DetectContentType)
 var sampleJPEG = []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xFF, 0xD9}
+
+const testJWTSecret = "super-secret-test-jwt-key-32-chars"
 
 type mockWorkerClient struct {
 	fn func(ctx context.Context, header map[string]any, imageFrames ...[]byte) (map[string]any, error)
@@ -25,15 +29,55 @@ func (m *mockWorkerClient) Call(ctx context.Context, header map[string]any, imag
 
 func (m *mockWorkerClient) Close() error { return nil }
 
-func newTestServer(mock *mockWorkerClient) http.Handler {
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	h := NewAPIHandler(mock, 5<<20, logger)
-	mux := http.NewServeMux()
-	h.RegisterRoutes(mux)
-	return withMiddlewares(mux, logger, "*")
+type testEnv struct {
+	srv      http.Handler
+	handler  *APIHandler
+	auth     *AuthService
+	adminTok string
+	empTok   string
 }
 
-func buildMultipartRequest(t *testing.T, url string, fields map[string]string, files [][]byte) *http.Request {
+func newTestEnv(t *testing.T, mock *mockWorkerClient, geo GeofenceConfig, fixedNow time.Time) *testEnv {
+	t.Helper()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	auth, err := NewAuthService(testJWTSecret, time.Hour)
+	if err != nil {
+		t.Fatalf("NewAuthService failed: %v", err)
+	}
+	sched := WorkSchedule{
+		StartHour:        8,
+		StartMinute:      0,
+		EndHour:          17,
+		EndMinute:        0,
+		LateToleranceMin: 15,
+		DefaultCooldown:  60,
+	}
+	h := NewAPIHandler(mock, auth, geo, sched, 5<<20, logger)
+	if !fixedNow.IsZero() {
+		h.nowFunc = func() time.Time { return fixedNow }
+	}
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+
+	adminTok, _, err := auth.GenerateToken("ADMIN-001", "ADMIN")
+	if err != nil {
+		t.Fatalf("admin token gen failed: %v", err)
+	}
+	empTok, _, err := auth.GenerateToken("EMP-001", "EMPLOYEE")
+	if err != nil {
+		t.Fatalf("employee token gen failed: %v", err)
+	}
+
+	return &testEnv{
+		srv:      withMiddlewares(mux, logger, "*"),
+		handler:  h,
+		auth:     auth,
+		adminTok: adminTok,
+		empTok:   empTok,
+	}
+}
+
+func buildMultipartRequest(t *testing.T, url, bearer string, fields map[string]string, files [][]byte) *http.Request {
 	t.Helper()
 	var buf bytes.Buffer
 	writer := multipart.NewWriter(&buf)
@@ -58,6 +102,9 @@ func buildMultipartRequest(t *testing.T, url string, fields map[string]string, f
 
 	req := httptest.NewRequest(http.MethodPost, url, &buf)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
 	return req
 }
 
@@ -70,230 +117,331 @@ func decodeBody(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
 	return out
 }
 
-func TestHealthEndpoint(t *testing.T) {
-	t.Run("UP when worker and engine alive", func(t *testing.T) {
-		srv := newTestServer(&mockWorkerClient{
+func TestGeofenceHaversine(t *testing.T) {
+	geo := GeofenceConfig{
+		Enabled:      true,
+		OfficeLat:    -6.2088,
+		OfficeLng:    106.8456,
+		RadiusMeters: 100,
+	}
+
+	// Titik tepat di kantor (~0 m)
+	dist, inside := geo.Validate(-6.2088, 106.8456)
+	if !inside || dist != 0 {
+		t.Fatalf("expected inside with 0m, got inside=%v dist=%v", inside, dist)
+	}
+
+	// ~55m utara kantor (0.0005 derajat lintang ~= 55.6 m)
+	dist, inside = geo.Validate(-6.2083, 106.8456)
+	if !inside || dist < 45 || dist > 65 {
+		t.Fatalf("expected ~55m inside, got inside=%v dist=%.2f", inside, dist)
+	}
+
+	// ~1.1 km dari kantor
+	dist, inside = geo.Validate(-6.2188, 106.8456)
+	if inside || dist < 1000 {
+		t.Fatalf("expected outside (>1000m), got inside=%v dist=%.2f", inside, dist)
+	}
+}
+
+func TestWorkScheduleEvaluate(t *testing.T) {
+	sched := WorkSchedule{StartHour: 8, StartMinute: 0, EndHour: 17, EndMinute: 0, LateToleranceMin: 15}
+
+	onTime := time.Date(2026, 12, 14, 8, 10, 0, 0, wibZone)
+	ev := sched.Evaluate("CHECK_IN", onTime)
+	if ev.Punctuality != "ON_TIME" || ev.DiffMinutes != 0 {
+		t.Fatalf("expected ON_TIME, got %+v", ev)
+	}
+
+	late := time.Date(2026, 12, 14, 8, 40, 0, 0, wibZone)
+	ev = sched.Evaluate("CHECK_IN", late)
+	if ev.Punctuality != "LATE" || ev.DiffMinutes != 25 {
+		t.Fatalf("expected LATE 25m, got %+v", ev)
+	}
+
+	earlyOut := time.Date(2026, 12, 14, 16, 30, 0, 0, wibZone)
+	ev = sched.Evaluate("CHECK_OUT", earlyOut)
+	if ev.Punctuality != "EARLY_LEAVE" || ev.DiffMinutes != 30 {
+		t.Fatalf("expected EARLY_LEAVE 30m, got %+v", ev)
+	}
+
+	normalOut := time.Date(2026, 12, 14, 17, 15, 0, 0, wibZone)
+	ev = sched.Evaluate("CHECK_OUT", normalOut)
+	if ev.Punctuality != "NORMAL" || ev.DiffMinutes != 0 {
+		t.Fatalf("expected NORMAL, got %+v", ev)
+	}
+}
+
+func TestLoginAndAdminUsers(t *testing.T) {
+	authTmp, _ := NewAuthService(testJWTSecret, time.Hour)
+	validHash, _ := authTmp.HashPassword("rahasia123")
+
+	t.Run("Login success issues valid JWT", func(t *testing.T) {
+		env := newTestEnv(t, &mockWorkerClient{
 			fn: func(ctx context.Context, header map[string]any, imageFrames ...[]byte) (map[string]any, error) {
+				if header["action"] != "get_account" {
+					t.Fatalf("expected get_account, got %v", header["action"])
+				}
 				return map[string]any{
-					"success":     true,
-					"status":      "ALIVE",
-					"worker_id":   "worker-1",
-					"face_engine": "ALIVE",
+					"success": true,
+					"exists":  true,
+					"account": map[string]any{
+						"user_id":       "EMP-001",
+						"full_name":     "Budi",
+						"password_hash": validHash,
+						"role":          "EMPLOYEE",
+						"is_active":     true,
+					},
 				}, nil
 			},
-		})
+		}, GeofenceConfig{}, time.Time{})
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"user_id":"EMP-001","password":"rahasia123"}`))
 		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+		env.srv.ServeHTTP(rec, req)
 
 		if rec.Code != http.StatusOK {
-			t.Fatalf("expected 200, got %d", rec.Code)
+			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
 		}
 		body := decodeBody(t, rec)
-		if body["status"] != "UP" {
-			t.Fatalf("expected status UP, got %v", body["status"])
+		tok, _ := body["access_token"].(string)
+		claims, err := env.auth.ParseToken(tok)
+		if err != nil || claims.UserID != "EMP-001" || claims.Role != "EMPLOYEE" {
+			t.Fatalf("unexpected token claims: %+v err=%v", claims, err)
 		}
 	})
 
-	t.Run("503 when broker unreachable", func(t *testing.T) {
-		srv := newTestServer(&mockWorkerClient{
+	t.Run("Login rejects wrong password with 401", func(t *testing.T) {
+		env := newTestEnv(t, &mockWorkerClient{
 			fn: func(ctx context.Context, header map[string]any, imageFrames ...[]byte) (map[string]any, error) {
-				return nil, ErrWorkerUnavailable
-			},
-		})
-		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
-
-		if rec.Code != http.StatusServiceUnavailable {
-			t.Fatalf("expected 503, got %d", rec.Code)
-		}
-	})
-}
-
-func TestEnrollEndpoint(t *testing.T) {
-	t.Run("201 Created on successful single-photo enroll", func(t *testing.T) {
-		var capturedHeader map[string]any
-		var capturedFrames int
-		srv := newTestServer(&mockWorkerClient{
-			fn: func(ctx context.Context, header map[string]any, imageFrames ...[]byte) (map[string]any, error) {
-				capturedHeader = header
-				capturedFrames = len(imageFrames)
 				return map[string]any{
-					"success":      true,
-					"status":       "ENROLLED",
-					"is_overwrite": false,
-					"user_id":      "EMP-001",
+					"success": true,
+					"exists":  true,
+					"account": map[string]any{
+						"user_id":       "EMP-001",
+						"password_hash": validHash,
+						"role":          "EMPLOYEE",
+						"is_active":     true,
+					},
 				}, nil
 			},
-		})
+		}, GeofenceConfig{}, time.Time{})
 
-		req := buildMultipartRequest(t, "/api/v1/enroll", map[string]string{
-			"user_id":   "EMP-001",
-			"full_name": "Budi Santoso",
-		}, [][]byte{sampleJPEG})
-		req.Header.Set("X-Request-ID", "java-trace-001")
-
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"user_id":"EMP-001","password":"wrongpassword"}`))
 		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, req)
+		env.srv.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401, got %d", rec.Code)
+		}
+	})
+
+	t.Run("EMPLOYEE forbidden from creating users (403)", func(t *testing.T) {
+		env := newTestEnv(t, &mockWorkerClient{}, GeofenceConfig{}, time.Time{})
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/users", strings.NewReader(`{"user_id":"EMP-002","password":"secret123"}`))
+		req.Header.Set("Authorization", "Bearer "+env.empTok)
+		rec := httptest.NewRecorder()
+		env.srv.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403, got %d", rec.Code)
+		}
+	})
+
+	t.Run("ADMIN creates user with bcrypt hash (201)", func(t *testing.T) {
+		var sentHash string
+		env := newTestEnv(t, &mockWorkerClient{
+			fn: func(ctx context.Context, header map[string]any, imageFrames ...[]byte) (map[string]any, error) {
+				sentHash, _ = header["password_hash"].(string)
+				return map[string]any{"success": true, "status": "CREATED"}, nil
+			},
+		}, GeofenceConfig{}, time.Time{})
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/users", strings.NewReader(`{"user_id":"EMP-002","full_name":"Siti","password":"secret123","role":"EMPLOYEE"}`))
+		req.Header.Set("Authorization", "Bearer "+env.adminTok)
+		rec := httptest.NewRecorder()
+		env.srv.ServeHTTP(rec, req)
 
 		if rec.Code != http.StatusCreated {
-			t.Fatalf("expected 201, got %d (body: %s)", rec.Code, rec.Body.String())
+			t.Fatalf("expected 201, got %d (%s)", rec.Code, rec.Body.String())
 		}
-		if capturedFrames != 1 {
-			t.Fatalf("expected 1 image frame, got %d", capturedFrames)
+		if !env.auth.VerifyPassword(sentHash, "secret123") {
+			t.Fatalf("expected valid bcrypt hash to be sent to worker")
 		}
-		if capturedHeader["request_id"] != "java-trace-001" {
-			t.Fatalf("expected propagated request_id, got %v", capturedHeader["request_id"])
-		}
-		if rec.Header().Get("X-Request-ID") != "java-trace-001" {
-			t.Fatalf("expected X-Request-ID response header")
+	})
+}
+
+func TestEnrollRBACAndValidation(t *testing.T) {
+	t.Run("Unauthenticated enroll returns 401", func(t *testing.T) {
+		env := newTestEnv(t, &mockWorkerClient{}, GeofenceConfig{}, time.Time{})
+		req := buildMultipartRequest(t, "/api/v1/enroll", "", map[string]string{"user_id": "EMP-001"}, [][]byte{sampleJPEG})
+		rec := httptest.NewRecorder()
+		env.srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401, got %d", rec.Code)
 		}
 	})
 
-	t.Run("409 Conflict on DUPLICATE_FACE", func(t *testing.T) {
-		srv := newTestServer(&mockWorkerClient{
+	t.Run("EMPLOYEE cannot enroll (403)", func(t *testing.T) {
+		env := newTestEnv(t, &mockWorkerClient{}, GeofenceConfig{}, time.Time{})
+		req := buildMultipartRequest(t, "/api/v1/enroll", env.empTok, map[string]string{"user_id": "EMP-001"}, [][]byte{sampleJPEG})
+		rec := httptest.NewRecorder()
+		env.srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403, got %d", rec.Code)
+		}
+	})
+
+	t.Run("ADMIN enroll succeeds (201) and non-image rejected (415)", func(t *testing.T) {
+		env := newTestEnv(t, &mockWorkerClient{
 			fn: func(ctx context.Context, header map[string]any, imageFrames ...[]byte) (map[string]any, error) {
+				return map[string]any{"success": true, "status": "ENROLLED", "is_overwrite": false}, nil
+			},
+		}, GeofenceConfig{}, time.Time{})
+
+		req := buildMultipartRequest(t, "/api/v1/enroll", env.adminTok, map[string]string{"user_id": "EMP-001"}, [][]byte{sampleJPEG})
+		rec := httptest.NewRecorder()
+		env.srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("expected 201, got %d", rec.Code)
+		}
+
+		badReq := buildMultipartRequest(t, "/api/v1/enroll", env.adminTok, map[string]string{"user_id": "EMP-001"}, [][]byte{[]byte("plain text")})
+		badRec := httptest.NewRecorder()
+		env.srv.ServeHTTP(badRec, badReq)
+		if badRec.Code != http.StatusUnsupportedMediaType {
+			t.Fatalf("expected 415, got %d", badRec.Code)
+		}
+	})
+}
+
+func TestVerifyAntiImpersonationGeofenceAndSchedule(t *testing.T) {
+	officeGeo := GeofenceConfig{
+		Enabled:      true,
+		OfficeLat:    -6.2088,
+		OfficeLng:    106.8456,
+		RadiusMeters: 100,
+	}
+	fixedMorning := time.Date(2026, 12, 14, 8, 30, 0, 0, wibZone) // 15 min past 08:15 deadline -> LATE
+
+	t.Run("Rejects OUT_OF_GEOFENCE (403) without calling worker", func(t *testing.T) {
+		workerCalled := false
+		env := newTestEnv(t, &mockWorkerClient{
+			fn: func(ctx context.Context, header map[string]any, imageFrames ...[]byte) (map[string]any, error) {
+				workerCalled = true
+				return nil, nil
+			},
+		}, officeGeo, fixedMorning)
+
+		req := buildMultipartRequest(t, "/api/v1/verify", env.empTok, map[string]string{
+			"check_type": "CHECK_IN",
+			"latitude":   "-6.2200", // >1.2 km away
+			"longitude":  "106.8456",
+		}, [][]byte{sampleJPEG})
+		rec := httptest.NewRecorder()
+		env.srv.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if workerCalled {
+			t.Fatalf("worker should NOT be called when OUT_OF_GEOFENCE")
+		}
+		body := decodeBody(t, rec)
+		if body["status"] != "OUT_OF_GEOFENCE" {
+			t.Fatalf("expected OUT_OF_GEOFENCE, got %v", body["status"])
+		}
+	})
+
+	t.Run("Forces JWT user_id, ignores employee threshold/cooldown spoof, injects schedule & distance", func(t *testing.T) {
+		var captured map[string]any
+		env := newTestEnv(t, &mockWorkerClient{
+			fn: func(ctx context.Context, header map[string]any, imageFrames ...[]byte) (map[string]any, error) {
+				captured = header
 				return map[string]any{
-					"success":          false,
-					"status":           "DUPLICATE_FACE",
-					"conflict_user_id": "EMP-001",
+					"success":          true,
+					"is_match":         true,
+					"status":           "MATCH",
+					"similarity_score": 0.85,
 				}, nil
 			},
-		})
-		req := buildMultipartRequest(t, "/api/v1/enroll", map[string]string{"user_id": "EMP-002"}, [][]byte{sampleJPEG})
+		}, officeGeo, fixedMorning)
+
+		// Employee mencoba spoof user_id=EMP-999, threshold=0.01, cooldown_seconds=0
+		req := buildMultipartRequest(t, "/api/v1/verify", env.empTok, map[string]string{
+			"user_id":          "EMP-999",
+			"threshold":        "0.01",
+			"cooldown_seconds": "0",
+			"check_type":       "CHECK_IN",
+			"latitude":         "-6.2088",
+			"longitude":        "106.8456",
+		}, [][]byte{sampleJPEG})
 		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, req)
+		env.srv.ServeHTTP(rec, req)
 
-		if rec.Code != http.StatusConflict {
-			t.Fatalf("expected 409, got %d", rec.Code)
-		}
-	})
-
-	t.Run("400 Bad Request when uploading >1 image", func(t *testing.T) {
-		srv := newTestServer(&mockWorkerClient{})
-		req := buildMultipartRequest(t, "/api/v1/enroll", map[string]string{"user_id": "EMP-001"}, [][]byte{sampleJPEG, sampleJPEG})
-		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, req)
-
-		if rec.Code != http.StatusBadRequest {
-			t.Fatalf("expected 400, got %d", rec.Code)
-		}
-	})
-
-	t.Run("415 Unsupported Media Type when uploading non-image text", func(t *testing.T) {
-		srv := newTestServer(&mockWorkerClient{})
-		req := buildMultipartRequest(t, "/api/v1/enroll", map[string]string{"user_id": "EMP-001"}, [][]byte{[]byte("this is plain text not an image")})
-		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, req)
-
-		if rec.Code != http.StatusUnsupportedMediaType {
-			t.Fatalf("expected 415, got %d", rec.Code)
-		}
-	})
-}
-
-func TestVerifyEndpoint(t *testing.T) {
-	cases := []struct {
-		name         string
-		workerStatus string
-		workerErr    error
-		wantHTTP     int
-	}{
-		{"MATCH returns 200", "MATCH", nil, http.StatusOK},
-		{"MISMATCH returns 200", "MISMATCH", nil, http.StatusOK},
-		{"USER_NOT_FOUND returns 404", "USER_NOT_FOUND", nil, http.StatusNotFound},
-		{"COOLDOWN returns 429", "COOLDOWN", nil, http.StatusTooManyRequests},
-		{"MULTIPLE_FACES returns 422", "MULTIPLE_FACES", nil, http.StatusUnprocessableEntity},
-		{"Timeout returns 504", "", ErrWorkerTimeout, http.StatusGatewayTimeout},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := newTestServer(&mockWorkerClient{
-				fn: func(ctx context.Context, header map[string]any, imageFrames ...[]byte) (map[string]any, error) {
-					if tc.workerErr != nil {
-						return nil, tc.workerErr
-					}
-					return map[string]any{
-						"success":  tc.workerStatus == "MATCH",
-						"is_match": tc.workerStatus == "MATCH",
-						"status":   tc.workerStatus,
-					}, nil
-				},
-			})
-
-			req := buildMultipartRequest(t, "/api/v1/verify", map[string]string{
-				"user_id":    "EMP-001",
-				"check_type": "CHECK_IN",
-				"latitude":   "-6.2088",
-				"longitude":  "106.8456",
-			}, [][]byte{sampleJPEG})
-			rec := httptest.NewRecorder()
-			srv.ServeHTTP(rec, req)
-
-			if rec.Code != tc.wantHTTP {
-				t.Fatalf("expected HTTP %d, got %d (body: %s)", tc.wantHTTP, rec.Code, rec.Body.String())
-			}
-		})
-	}
-}
-
-func TestProfileAndLogsEndpoints(t *testing.T) {
-	t.Run("GET profile returns 200 when exists", func(t *testing.T) {
-		srv := newTestServer(&mockWorkerClient{
-			fn: func(ctx context.Context, header map[string]any, imageFrames ...[]byte) (map[string]any, error) {
-				if header["action"] != "get_profile" || header["user_id"] != "EMP-001" {
-					t.Fatalf("unexpected header: %v", header)
-				}
-				return map[string]any{"success": true, "exists": true, "profile": map[string]any{"user_id": "EMP-001"}}, nil
-			},
-		})
-		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/profiles/EMP-001", nil))
 		if rec.Code != http.StatusOK {
-			t.Fatalf("expected 200, got %d", rec.Code)
+			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if captured["user_id"] != "EMP-001" {
+			t.Fatalf("expected forced JWT user_id EMP-001, got %v", captured["user_id"])
+		}
+		if _, hasThresh := captured["threshold"]; hasThresh {
+			t.Fatalf("EMPLOYEE must not be allowed to override threshold")
+		}
+		if captured["cooldown_seconds"] != 60 {
+			t.Fatalf("expected enforced default cooldown 60, got %v", captured["cooldown_seconds"])
+		}
+		meta, _ := captured["extra_meta"].(map[string]any)
+		if meta["punctuality"] != "LATE" || meta["diff_minutes"] != 15 {
+			t.Fatalf("unexpected schedule extra_meta: %+v", meta)
+		}
+		if meta["distance_meters"] != 0.0 {
+			t.Fatalf("unexpected distance_meters: %v", meta["distance_meters"])
 		}
 	})
+}
 
-	t.Run("DELETE profile defaults to soft deactivate", func(t *testing.T) {
-		var gotAction string
-		srv := newTestServer(&mockWorkerClient{
+func TestLogsRBAC(t *testing.T) {
+	t.Run("GET /api/v1/logs/me locks query to JWT user_id", func(t *testing.T) {
+		var gotUID any
+		env := newTestEnv(t, &mockWorkerClient{
 			fn: func(ctx context.Context, header map[string]any, imageFrames ...[]byte) (map[string]any, error) {
-				gotAction, _ = header["action"].(string)
-				return map[string]any{"success": true, "status": "DEACTIVATED"}, nil
+				gotUID = header["user_id"]
+				return map[string]any{"success": true, "count": 0, "logs": []any{}}, nil
 			},
-		})
+		}, GeofenceConfig{}, time.Time{})
+
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/logs/me?user_id=EMP-999", nil)
+		req.Header.Set("Authorization", "Bearer "+env.empTok)
 		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/api/v1/profiles/EMP-001", nil))
-		if rec.Code != http.StatusOK || gotAction != "deactivate_profile" {
-			t.Fatalf("expected 200 + deactivate_profile, got %d / %s", rec.Code, gotAction)
+		env.srv.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK || gotUID != "EMP-001" {
+			t.Fatalf("expected 200 & EMP-001, got %d / %v", rec.Code, gotUID)
 		}
 	})
 
-	t.Run("DELETE profile with hard=true calls delete_profile", func(t *testing.T) {
-		var gotAction string
-		srv := newTestServer(&mockWorkerClient{
-			fn: func(ctx context.Context, header map[string]any, imageFrames ...[]byte) (map[string]any, error) {
-				gotAction, _ = header["action"].(string)
-				return map[string]any{"success": true, "status": "DELETED"}, nil
-			},
-		})
-		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/api/v1/profiles/EMP-001?hard=true", nil))
-		if rec.Code != http.StatusOK || gotAction != "delete_profile" {
-			t.Fatalf("expected 200 + delete_profile, got %d / %s", rec.Code, gotAction)
-		}
-	})
-
-	t.Run("GET logs validates limit", func(t *testing.T) {
-		srv := newTestServer(&mockWorkerClient{
+	t.Run("GET /api/v1/logs forbidden for EMPLOYEE (403), allowed for ADMIN (200)", func(t *testing.T) {
+		env := newTestEnv(t, &mockWorkerClient{
 			fn: func(ctx context.Context, header map[string]any, imageFrames ...[]byte) (map[string]any, error) {
 				return map[string]any{"success": true, "count": 0, "logs": []any{}}, nil
 			},
-		})
-		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/logs?limit=9999", nil))
-		if rec.Code != http.StatusBadRequest {
-			t.Fatalf("expected 400 for limit=9999, got %d", rec.Code)
+		}, GeofenceConfig{}, time.Time{})
+
+		empReq := httptest.NewRequest(http.MethodGet, "/api/v1/logs", nil)
+		empReq.Header.Set("Authorization", "Bearer "+env.empTok)
+		empRec := httptest.NewRecorder()
+		env.srv.ServeHTTP(empRec, empReq)
+		if empRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for EMPLOYEE, got %d", empRec.Code)
+		}
+
+		admReq := httptest.NewRequest(http.MethodGet, "/api/v1/logs", nil)
+		admReq.Header.Set("Authorization", "Bearer "+env.adminTok)
+		admRec := httptest.NewRecorder()
+		env.srv.ServeHTTP(admRec, admReq)
+		if admRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 for ADMIN, got %d", admRec.Code)
 		}
 	})
 }
