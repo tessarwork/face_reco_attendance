@@ -67,6 +67,7 @@ func (h *APIHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/profiles/{user_id}", h.auth.RequireRole("ADMIN", h.HandleGetProfile))
 	mux.HandleFunc("DELETE /api/v1/profiles/{user_id}", h.auth.RequireRole("ADMIN", h.HandleDeleteProfile))
 	mux.HandleFunc("GET /api/v1/logs", h.auth.RequireRole("ADMIN", h.HandleGetLogs))
+	mux.HandleFunc("GET /api/v1/reports/export", h.auth.RequireRole("ADMIN", h.HandleExportReport))
 }
 
 // HandleHealth mengecek konektivitas end-to-end: Controller -> Broker -> Worker -> FaceEngine.
@@ -478,6 +479,89 @@ func (h *APIHandler) HandleGetLogs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// HandleExportReport menghasilkan file Excel (.xlsx) 3-sheet (Rekap Harian, Ringkasan Karyawan, Detail Audit Log) untuk ADMIN.
+func (h *APIHandler) HandleExportReport(w http.ResponseWriter, r *http.Request) {
+	reqID := RequestIDFromContext(r.Context())
+	q := r.URL.Query()
+
+	nowWIB := h.nowFunc().In(wibZone)
+	defaultFrom := time.Date(nowWIB.Year(), nowWIB.Month(), 1, 0, 0, 0, 0, wibZone).Format("2006-01-02")
+	defaultTo := nowWIB.Format("2006-01-02")
+
+	fromStr := strings.TrimSpace(q.Get("from"))
+	if fromStr == "" {
+		fromStr = defaultFrom
+	}
+	toStr := strings.TrimSpace(q.Get("to"))
+	if toStr == "" {
+		toStr = defaultTo
+	}
+
+	fromTime, err := time.Parse("2006-01-02", fromStr)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, reqID, "INVALID_REQUEST", "Query param 'from' must use format YYYY-MM-DD")
+		return
+	}
+	toTime, err := time.Parse("2006-01-02", toStr)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, reqID, "INVALID_REQUEST", "Query param 'to' must use format YYYY-MM-DD")
+		return
+	}
+	if fromTime.After(toTime) {
+		writeError(w, http.StatusBadRequest, reqID, "INVALID_REQUEST", "Query param 'from' cannot be later than 'to'")
+		return
+	}
+
+	header := map[string]any{
+		"action":     "get_logs",
+		"request_id": reqID,
+		"start_date": fromStr,
+		"end_date":   toStr,
+		"order":      "ASC",
+		"limit":      10000,
+	}
+	uid := strings.TrimSpace(q.Get("user_id"))
+	if uid != "" {
+		header["user_id"] = uid
+	}
+
+	resp, err := h.client.Call(r.Context(), header)
+	if err != nil {
+		h.handleWorkerError(w, reqID, err)
+		return
+	}
+
+	var rawLogs []any
+	if logsSlice, ok := resp["logs"].([]any); ok {
+		rawLogs = logsSlice
+	}
+
+	xlsxBytes, err := buildAttendanceReportXLSX(rawLogs)
+	if err != nil {
+		h.logger.Error("report_xlsx_build_failed", "request_id", reqID, "error", err)
+		writeError(w, http.StatusInternalServerError, reqID, "REPORT_ERROR", "Failed to build Excel report")
+		return
+	}
+
+	filename := fmt.Sprintf("laporan_absensi_%s_sd_%s.xlsx", fromStr, toStr)
+	if uid != "" {
+		safeUID := strings.Map(func(r rune) rune {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+				return r
+			}
+			return '_'
+		}, uid)
+		filename = fmt.Sprintf("laporan_absensi_%s_%s_sd_%s.xlsx", safeUID, fromStr, toStr)
+	}
+
+	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Report-Row-Count", strconv.Itoa(len(rawLogs)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(xlsxBytes)
+}
+
 // parseMultipartSingleImage memvalidasi batas ukuran, jumlah file (tepat 1), dan magic bytes gambar.
 func (h *APIHandler) parseMultipartSingleImage(w http.ResponseWriter, r *http.Request, field string) ([]byte, int, error) {
 	// Batasi ukuran total body untuk mencegah kehabisan memori (file + 1 MB overhead form)
@@ -608,6 +692,8 @@ func mapEnrollHTTPStatus(resp map[string]any) int {
 		return http.StatusCreated
 	case "ALREADY_ENROLLED", "DUPLICATE_FACE":
 		return http.StatusConflict
+	case "ACCOUNT_NOT_FOUND":
+		return http.StatusNotFound
 	case "NO_FACE", "MULTIPLE_FACES", "FACE_TOO_SMALL", "LOW_CONFIDENCE":
 		return http.StatusUnprocessableEntity
 	case "INVALID_REQUEST":

@@ -219,11 +219,16 @@ face_reco_attendance/
 │   ├── middleware.go           # X-Request-ID tracing, X-Real-IP, slog access logging, panic recovery
 │   └── controller_test.go      # Unit tests (Auth, RBAC, Geofence, Schedule, Handlers — race-tested)
 ├── deploy/
-│   └── nginx/                  # Nginx reverse proxy configs, TLS setup script & health landing page
+│   ├── start_stack.sh          # Background launcher for FaceEngine, Broker, Worker & Go Controller
+│   ├── stop_stack.sh           # Graceful shutdown helper for all background services
+│   └── nginx/                  # Nginx reverse proxy configs & TLS setup script
 │       ├── absen.conf          # HTTPS TLS 1.2/1.3, login/API rate limiting, keepalive proxy
 │       ├── absen_proxy_params.conf
-│       ├── index.html          # Lightweight HTTPS connectivity & status test page
-│       └── setup_orangepi_nginx.sh # One-command Nginx + SAN SSL installer for Orange Pi / Debian
+│       └── setup_orangepi_nginx.sh # One-command Nginx + SAN SSL + frontend installer
+├── frontend/                   # Zero-dependency mobile-first Web UI (~44 KB total, offline LAN ready)
+│   ├── index.html              # Login, 1:1 Camera/GPS Check-In, My Logs & Admin Dashboard
+│   ├── styles.css              # Responsive dark-mode mobile styling & camera face guide overlay
+│   └── app.js                  # JWT auth, camera snapshot auto-resize, GPS & Admin API client
 ├── FaceEngine.py               # Core inference class (SCRFD detection, alignment, MobileFaceNet)
 ├── server_face_engine.py       # ZeroMQ REP singleton daemon wrapping FaceEngine
 ├── broker.py                   # ZeroMQ ROUTER <-> DEALER load-balancing proxy
@@ -407,6 +412,6 @@ Clients send multipart frames to the Broker (`tcp://127.0.0.1:5556`) structured 
 * [x] **Go REST API Controller (`controller/`):** Lightweight `net/http` + pure-Go ZeroMQ gateway (`8.11 MB` idle RSS) with bounded connection pooling, image edge validation, and `X-Request-ID` tracing.
 * [x] **Standalone Auth, Geofencing & Shift Engine:** JWT HS256 + `bcrypt` authentication, RBAC (`ADMIN`/`EMPLOYEE`), anti-impersonation/anti-cheat enforcement, Haversine GPS geofencing, and WIB work-schedule rules.
 * [x] **Nginx Reverse Proxy & HTTPS Config (`deploy/nginx/`):** TLS 1.2/1.3 termination (SAN local cert / Certbot ready), login & API rate limiting (`limit_req`), keepalive upstream proxy, and automated Orange Pi / Debian installer script.
-* [ ] **Lightweight Mobile Web UI (`frontend/`):** HTML5 camera (`getUserMedia`) + GPS check-in interface and Admin enrollment dashboard.
+* [x] **Lightweight Mobile Web UI (`frontend/`):** Zero-dependency HTML5 camera (`getUserMedia` with 640px JPEG resize) + GPS check-in interface, personal log history, and role-gated Admin dashboard (user creation, camera/file enrollment, profile management, and audit logs).
 * [ ] **Anti-Spoofing / Liveness Detection:** Presentation-attack detection (preventing phone screen / printed photo spoofing) prior to embedding extraction.
 * [ ] **Containerization & Process Management:** `systemd` unit files / `docker-compose.yml` for automated multi-service startup.

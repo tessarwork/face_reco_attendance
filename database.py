@@ -346,28 +346,45 @@ class AttendanceDB:
             return int(cur.lastrowid)
 
     def get_logs(
-        self, user_id: Optional[str] = None, limit: int = 50
+        self,
+        user_id: Optional[str] = None,
+        limit: int = 50,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        order: str = "DESC",
     ) -> List[Dict[str, Any]]:
-        """Mengambil riwayat log absensi terbaru."""
+        """Mengambil riwayat log absensi dengan filter opsional user_id dan rentang tanggal (YYYY-MM-DD)."""
+        conditions: List[str] = []
+        params: List[Any] = []
+
         if user_id:
-            rows = self.conn.execute(
-                """
-                SELECT * FROM attendance_logs
-                WHERE user_id = ?
-                ORDER BY id DESC
-                LIMIT ?
-                """,
-                (user_id, limit),
-            ).fetchall()
-        else:
-            rows = self.conn.execute(
-                """
-                SELECT * FROM attendance_logs
-                ORDER BY id DESC
-                LIMIT ?
-                """,
-                (limit,),
-            ).fetchall()
+            conditions.append("l.user_id = ?")
+            params.append(user_id)
+        if start_date:
+            conditions.append("substr(l.created_at, 1, 10) >= ?")
+            params.append(start_date)
+        if end_date:
+            conditions.append("substr(l.created_at, 1, 10) <= ?")
+            params.append(end_date)
+
+        where_sql = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        order_sql = "ASC" if str(order).upper().strip() == "ASC" else "DESC"
+        params.append(limit)
+
+        rows = self.conn.execute(
+            f"""
+            SELECT
+                l.*,
+                COALESCE(NULLIF(a.full_name, ''), NULLIF(fp.full_name, ''), '') AS full_name
+            FROM attendance_logs l
+            LEFT JOIN accounts a ON l.user_id = a.user_id
+            LEFT JOIN face_profiles fp ON l.user_id = fp.user_id
+            {where_sql}
+            ORDER BY l.id {order_sql}
+            LIMIT ?
+            """,
+            params,
+        ).fetchall()
 
         results = []
         for row in rows:

@@ -1,0 +1,16 @@
+[Unit]
+Description=Absen Engine SQLite WAL Online Backup
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=__APP_USER__
+Group=__APP_GROUP__
+WorkingDirectory=__APP_DIR__
+ExecStart=/usr/bin/env bash __APP_DIR__/deploy/backup_db.sh
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+NoNewPrivileges=true
+PrivateTmp=true
+SyslogIdentifier=absen-backup

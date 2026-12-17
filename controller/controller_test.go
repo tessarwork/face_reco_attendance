@@ -1,9 +1,11 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"io"
 	"log/slog"
 	"mime/multipart"
@@ -313,6 +315,21 @@ func TestEnrollRBACAndValidation(t *testing.T) {
 			t.Fatalf("expected 415, got %d", badRec.Code)
 		}
 	})
+
+	t.Run("ADMIN enroll returns 404 when ACCOUNT_NOT_FOUND", func(t *testing.T) {
+		env := newTestEnv(t, &mockWorkerClient{
+			fn: func(ctx context.Context, header map[string]any, imageFrames ...[]byte) (map[string]any, error) {
+				return map[string]any{"success": false, "status": "ACCOUNT_NOT_FOUND"}, nil
+			},
+		}, GeofenceConfig{}, time.Time{})
+
+		req := buildMultipartRequest(t, "/api/v1/enroll", env.adminTok, map[string]string{"user_id": "TYPO-999"}, [][]byte{sampleJPEG})
+		rec := httptest.NewRecorder()
+		env.srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("expected 404, got %d", rec.Code)
+		}
+	})
 }
 
 func TestVerifyAntiImpersonationGeofenceAndSchedule(t *testing.T) {
@@ -442,6 +459,165 @@ func TestLogsRBAC(t *testing.T) {
 		env.srv.ServeHTTP(admRec, admReq)
 		if admRec.Code != http.StatusOK {
 			t.Fatalf("expected 200 for ADMIN, got %d", admRec.Code)
+		}
+	})
+}
+
+func TestReportExportXLSX(t *testing.T) {
+	mockLogs := []any{
+		map[string]any{
+			"id":               float64(1),
+			"request_id":       "req-1",
+			"user_id":          "EMP-001",
+			"full_name":        "Budi & Santoso",
+			"action":           "CHECK_IN",
+			"status":           "MATCH",
+			"similarity_score": 0.8123,
+			"det_score":        0.9102,
+			"latency_ms":       25.4,
+			"latitude":         -6.2088,
+			"longitude":        106.8456,
+			"device_info":      "Android Browser",
+			"extra_meta": map[string]any{
+				"punctuality":     "LATE",
+				"diff_minutes":    float64(12),
+				"distance_meters": 42.5,
+			},
+			"created_at": "2026-12-17T08:27:00.000+07:00",
+		},
+		map[string]any{
+			"id":               float64(2),
+			"request_id":       "req-2",
+			"user_id":          "EMP-001",
+			"full_name":        "Budi & Santoso",
+			"action":           "CHECK_OUT",
+			"status":           "MATCH",
+			"similarity_score": 0.8451,
+			"det_score":        0.8950,
+			"latency_ms":       22.1,
+			"device_info":      "Android Browser",
+			"extra_meta": map[string]any{
+				"punctuality":  "NORMAL",
+				"diff_minutes": float64(0),
+			},
+			"created_at": "2026-12-17T17:27:00.000+07:00",
+		},
+		map[string]any{
+			"id":          float64(3),
+			"request_id":  "req-3",
+			"user_id":     "EMP-001",
+			"full_name":   "Budi & Santoso",
+			"action":      "CHECK_IN",
+			"status":      "COOLDOWN",
+			"device_info": "Android Browser",
+			"created_at":  "2026-12-17T08:27:30.000+07:00",
+		},
+	}
+
+	var capturedHeader map[string]any
+	env := newTestEnv(t, &mockWorkerClient{
+		fn: func(ctx context.Context, header map[string]any, imageFrames ...[]byte) (map[string]any, error) {
+			capturedHeader = header
+			return map[string]any{"success": true, "count": len(mockLogs), "logs": mockLogs}, nil
+		},
+	}, GeofenceConfig{}, time.Date(2026, 12, 17, 12, 0, 0, 0, wibZone))
+
+	t.Run("EMPLOYEE forbidden from exporting report (403)", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/reports/export", nil)
+		req.Header.Set("Authorization", "Bearer "+env.empTok)
+		rec := httptest.NewRecorder()
+		env.srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403, got %d", rec.Code)
+		}
+	})
+
+	t.Run("Rejects invalid date range (400)", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/reports/export?from=2026-12-20&to=2026-12-10", nil)
+		req.Header.Set("Authorization", "Bearer "+env.adminTok)
+		rec := httptest.NewRecorder()
+		env.srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 when from > to, got %d", rec.Code)
+		}
+	})
+
+	t.Run("ADMIN exports valid 3-sheet XLSX workbook", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/reports/export?from=2026-12-01&to=2026-12-17", nil)
+		req.Header.Set("Authorization", "Bearer "+env.adminTok)
+		rec := httptest.NewRecorder()
+		env.srv.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		if capturedHeader["start_date"] != "2026-12-01" || capturedHeader["end_date"] != "2026-12-17" {
+			t.Fatalf("unexpected ZMQ date header: %+v", capturedHeader)
+		}
+		if !strings.Contains(rec.Header().Get("Content-Type"), "spreadsheetml.sheet") {
+			t.Fatalf("unexpected Content-Type: %s", rec.Header().Get("Content-Type"))
+		}
+		if !strings.Contains(rec.Header().Get("Content-Disposition"), "laporan_absensi_2026-12-01_sd_2026-12-17.xlsx") {
+			t.Fatalf("unexpected Content-Disposition: %s", rec.Header().Get("Content-Disposition"))
+		}
+
+		// Verifikasi file adalah ZIP XLSX valid & seluruh XML di dalamnya well-formed
+		zr, err := zip.NewReader(bytes.NewReader(rec.Body.Bytes()), int64(rec.Body.Len()))
+		if err != nil {
+			t.Fatalf("output is not valid zip/xlsx: %v", err)
+		}
+
+		parts := map[string]string{}
+		for _, f := range zr.File {
+			rc, err := f.Open()
+			if err != nil {
+				t.Fatalf("open %s: %v", f.Name, err)
+			}
+			raw, err := io.ReadAll(rc)
+			_ = rc.Close()
+			if err != nil {
+				t.Fatalf("read %s: %v", f.Name, err)
+			}
+			// Pastikan XML well-formed
+			dec := xml.NewDecoder(bytes.NewReader(raw))
+			for {
+				if _, err := dec.Token(); err == io.EOF {
+					break
+				} else if err != nil {
+					t.Fatalf("malformed XML in %s: %v", f.Name, err)
+				}
+			}
+			parts[f.Name] = string(raw)
+		}
+
+		for _, reqPart := range []string{
+			"[Content_Types].xml",
+			"_rels/.rels",
+			"xl/workbook.xml",
+			"xl/_rels/workbook.xml.rels",
+			"xl/styles.xml",
+			"xl/worksheets/sheet1.xml",
+			"xl/worksheets/sheet2.xml",
+			"xl/worksheets/sheet3.xml",
+		} {
+			if _, ok := parts[reqPart]; !ok {
+				t.Fatalf("missing required XLSX part: %s", reqPart)
+			}
+		}
+
+		// Verifikasi sheet1 (Rekap Harian): durasi 08:27 -> 17:27 = 9 jam, nama ter-escape XML
+		if !strings.Contains(parts["xl/worksheets/sheet1.xml"], "Budi &amp; Santoso") {
+			t.Fatalf("expected escaped full_name in sheet1")
+		}
+		if !strings.Contains(parts["xl/worksheets/sheet1.xml"], "08:27:00") || !strings.Contains(parts["xl/worksheets/sheet1.xml"], "17:27:00") {
+			t.Fatalf("expected check-in & check-out times in sheet1")
+		}
+		if !strings.Contains(parts["xl/worksheets/sheet1.xml"], "<v>9</v>") {
+			t.Fatalf("expected 9 hours duration in sheet1, got: %s", parts["xl/worksheets/sheet1.xml"])
+		}
+		// Verifikasi sheet3 (Detail Audit Log) memuat event COOLDOWN juga
+		if !strings.Contains(parts["xl/worksheets/sheet3.xml"], "COOLDOWN") {
+			t.Fatalf("expected COOLDOWN audit entry in sheet3")
 		}
 	})
 }

@@ -205,6 +205,7 @@ class AttendanceWorker:
         full_name = str(header.get("full_name", "")).strip()
         overwrite = bool(header.get("overwrite", False))
         check_duplicate = bool(header.get("check_duplicate", True))
+        require_account = bool(header.get("require_account", True))
         dup_thresh = float(
             header.get("duplicate_threshold", self.default_duplicate_threshold)
         )
@@ -228,6 +229,35 @@ class AttendanceWorker:
                 "message": "Enrollment wajib mengirimkan tepat 1 foto wajah",
                 "worker_id": self.worker_id,
             }
+
+        # 0. Validasi eksistensi akun di tabel accounts (cegah salah ketik user_id)
+        if require_account:
+            account = self.db.get_acc(user_id)
+            if account is None:
+                total_ms = round((time.perf_counter() - t_start) * 1000, 2)
+                log_id = self.db.insert_log(
+                    user_id=user_id,
+                    action="ENROLL",
+                    status="ACCOUNT_NOT_FOUND",
+                    request_id=request_id,
+                    latency_ms=total_ms,
+                    latitude=header.get("latitude"),
+                    longitude=header.get("longitude"),
+                    device_info=header.get("device_info"),
+                    extra_meta=header.get("extra_meta"),
+                )
+                return {
+                    "success": False,
+                    "request_id": request_id,
+                    "user_id": user_id,
+                    "status": "ACCOUNT_NOT_FOUND",
+                    "log_id": log_id,
+                    "latency_ms": total_ms,
+                    "worker_id": self.worker_id,
+                    "message": f"Akun '{user_id}' belum terdaftar. Buat akun terlebih dahulu (perhatikan huruf besar/kecil).",
+                }
+            if not full_name and account.full_name:
+                full_name = account.full_name
 
         # 1. Cek apakah user_id sudah pernah terdaftar (cegah overwrite tanpa izin)
         existing = self.db.get_profile(user_id)
@@ -765,8 +795,30 @@ class AttendanceWorker:
 
     def _handle_get_logs(self, header: Dict[str, Any]) -> Dict[str, Any]:
         user_id = header.get("user_id")
+        if user_id is not None:
+            user_id = str(user_id).strip() or None
         limit = int(header.get("limit", 50))
-        logs = self.db.get_logs(user_id=user_id, limit=limit)
+        if limit < 1:
+            limit = 50
+        elif limit > 10000:
+            limit = 10000
+        start_date = header.get("start_date")
+        if start_date is not None:
+            start_date = str(start_date).strip() or None
+        end_date = header.get("end_date")
+        if end_date is not None:
+            end_date = str(end_date).strip() or None
+        order = str(header.get("order", "DESC")).upper().strip()
+        if order not in ("ASC", "DESC"):
+            order = "DESC"
+
+        logs = self.db.get_logs(
+            user_id=user_id,
+            limit=limit,
+            start_date=start_date,
+            end_date=end_date,
+            order=order,
+        )
         return {
             "success": True,
             "count": len(logs),

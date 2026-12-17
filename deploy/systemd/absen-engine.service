@@ -1,0 +1,24 @@
+[Unit]
+Description=Absen Engine AI Inference Daemon (SCRFD + MobileFaceNet ONNX)
+After=network.target
+PartOf=absen.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=__APP_USER__
+Group=__APP_GROUP__
+WorkingDirectory=__APP_DIR__
+Environment=PYTHONUNBUFFERED=1
+ExecStart=__PYTHON_BIN__ __APP_DIR__/server_face_engine.py --port 5555
+KillSignal=SIGTERM
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+NoNewPrivileges=true
+PrivateTmp=true
+SyslogIdentifier=absen-engine
+
+[Install]
+WantedBy=absen.target

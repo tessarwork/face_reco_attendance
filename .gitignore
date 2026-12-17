@@ -13,4 +13,6 @@ __pycache__/
 *.db-shm
 .env
 logs/
+backups/
+*.db.gz
 controller/absen-controller

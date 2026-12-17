@@ -1,0 +1,26 @@
+[Unit]
+Description=Absen Engine Go REST API Controller
+After=network.target absen-broker.service absen-worker@1.service
+PartOf=absen.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=__APP_USER__
+Group=__APP_GROUP__
+WorkingDirectory=__APP_DIR__
+Environment=ADDR=127.0.0.1:8080
+Environment=BROKER_ADDR=tcp://127.0.0.1:5556
+EnvironmentFile=__APP_DIR__/.env
+ExecStart=__APP_DIR__/controller/absen-controller
+KillSignal=SIGTERM
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+NoNewPrivileges=true
+PrivateTmp=true
+SyslogIdentifier=absen-controller
+
+[Install]
+WantedBy=absen.target

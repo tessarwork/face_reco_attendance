@@ -1,0 +1,24 @@
+[Unit]
+Description=Absen Engine ZeroMQ Load-Balancing Broker (ROUTER/DEALER)
+After=network.target absen-engine.service
+PartOf=absen.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=__APP_USER__
+Group=__APP_GROUP__
+WorkingDirectory=__APP_DIR__
+Environment=PYTHONUNBUFFERED=1
+ExecStart=__PYTHON_BIN__ __APP_DIR__/broker.py --frontend tcp://0.0.0.0:5556 --backend tcp://0.0.0.0:5557
+KillSignal=SIGTERM
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+SyslogIdentifier=absen-broker
+
+[Install]
+WantedBy=absen.target

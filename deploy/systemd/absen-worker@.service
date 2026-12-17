@@ -1,0 +1,27 @@
+[Unit]
+Description=Absen Engine Attendance Worker #%i (ZeroMQ + SQLite WAL)
+After=network.target absen-broker.service absen-engine.service
+PartOf=absen.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=__APP_USER__
+Group=__APP_GROUP__
+WorkingDirectory=__APP_DIR__
+Environment=PYTHONUNBUFFERED=1
+Environment=THRESHOLD=0.35
+Environment=DUPLICATE_THRESHOLD=0.50
+EnvironmentFile=-__APP_DIR__/.env
+ExecStart=__PYTHON_BIN__ __APP_DIR__/worker.py --worker-id worker-%i --db __APP_DIR__/absen.db --threshold ${THRESHOLD} --duplicate-threshold ${DUPLICATE_THRESHOLD}
+KillSignal=SIGTERM
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+NoNewPrivileges=true
+PrivateTmp=true
+SyslogIdentifier=absen-worker-%i
+
+[Install]
+WantedBy=absen.target

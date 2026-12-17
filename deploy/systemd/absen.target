@@ -1,0 +1,7 @@
+[Unit]
+Description=Absen Engine Face Recognition Attendance Stack
+After=network-online.target
+Wants=absen-engine.service absen-broker.service absen-worker@1.service absen-controller.service
+
+[Install]
+WantedBy=multi-user.target

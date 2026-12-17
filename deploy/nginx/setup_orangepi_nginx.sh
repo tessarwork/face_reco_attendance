@@ -39,12 +39,18 @@ else
   echo "Sertifikat sudah ada (${CERT_FILE}), melewati pembuatan ulang."
 fi
 
-echo "=== [3/5] Menyalin Konfigurasi Nginx & Landing Page ==="
+echo "=== [3/5] Menyalin Konfigurasi Nginx & Frontend Web UI ==="
 mkdir -p /etc/nginx/snippets /var/www/absen
 cp "${SCRIPT_DIR}/absen_proxy_params.conf" /etc/nginx/snippets/absen_proxy_params.conf
 cp "${SCRIPT_DIR}/absen.conf" /etc/nginx/sites-available/absen
-cp "${SCRIPT_DIR}/index.html" /var/www/absen/index.html
-chmod 644 /var/www/absen/index.html
+
+FRONTEND_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)/frontend"
+if [[ -d "${FRONTEND_DIR}" ]]; then
+  cp -r "${FRONTEND_DIR}/." /var/www/absen/
+else
+  cp "${SCRIPT_DIR}/index.html" /var/www/absen/index.html
+fi
+chmod -R a+rX /var/www/absen
 
 echo "=== [4/5] Mengaktifkan Site 'absen' & Validasi Sintaks ==="
 rm -f /etc/nginx/sites-enabled/default

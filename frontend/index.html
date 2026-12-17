@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Absen Engine — Face Recognition Attendance</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Top Bar -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <div>
+        <div class="brand-title">Absen Engine</div>
+        <div class="brand-sub">Edge Face Recognition</div>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <span id="health-pill" class="pill pill-muted">Checking...</span>
+      <button id="btn-logout" class="btn btn-ghost btn-sm hidden" type="button">Keluar</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Security Context Warning (HTTP instead of HTTPS) -->
+    <div id="https-warning" class="alert alert-warn hidden">
+      Halaman tidak berjalan di <strong>HTTPS</strong>. Browser HP biasanya memblokir akses kamera dan GPS pada koneksi HTTP biasa.
+    </div>
+
+    <!-- ==================== LOGIN VIEW ==================== -->
+    <section id="view-login" class="card login-card">
+      <h1 class="card-title">Masuk ke Sistem Absensi</h1>
+      <p class="muted">Gunakan NIP / User ID dan password akun Anda.</p>
+
+      <form id="form-login" autocomplete="on">
+        <div class="form-group">
+          <label for="login-userid">User ID / NIP</label>
+          <input id="login-userid" name="user_id" type="text" placeholder="Contoh: EMP-001 atau ADMIN-001" required autocomplete="username" />
+        </div>
+        <div class="form-group">
+          <label for="login-password">Password</label>
+          <input id="login-password" name="password" type="password" placeholder="Masukkan password" required autocomplete="current-password" />
+        </div>
+        <button id="btn-login" type="submit" class="btn btn-primary btn-block">Masuk</button>
+      </form>
+      <div id="login-error" class="alert alert-err hidden"></div>
+    </section>
+
+    <!-- ==================== AUTHENTICATED APP VIEW ==================== -->
+    <section id="view-app" class="hidden">
+      <!-- User Banner -->
+      <div class="user-banner card">
+        <div>
+          <div id="user-name" class="user-name">-</div>
+          <div class="muted small">
+            ID: <strong id="user-id">-</strong> &middot;
+            <span id="user-role" class="pill pill-info">EMPLOYEE</span>
+          </div>
+        </div>
+        <div class="clock-box">
+          <div id="live-clock" class="live-clock">--:--:--</div>
+          <div class="muted small">WIB (UTC+7)</div>
+        </div>
+      </div>
+
+      <!-- Navigation Tabs -->
+      <nav class="tabs" role="tablist">
+        <button class="tab active" data-tab="absen" type="button">Absensi</button>
+        <button class="tab" data-tab="mylogs" type="button">Riwayat Saya</button>
+        <button id="tab-btn-admin" class="tab hidden" data-tab="admin" type="button">Panel Admin</button>
+      </nav>
+
+      <!-- ==================== TAB 1: ABSENSI (VERIFY 1:1) ==================== -->
+      <div id="tab-absen" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">Verifikasi Wajah (1:1)</h2>
+            <button id="btn-toggle-cam" class="btn btn-ghost btn-sm" type="button">Nyalakan Kamera</button>
+          </div>
+
+          <div class="camera-box">
+            <video id="verify-video" autoplay playsinline muted></video>
+            <div class="face-guide" aria-hidden="true"></div>
+            <div id="cam-placeholder" class="cam-placeholder">
+              Kamera belum aktif. Klik <strong>Nyalakan Kamera</strong> untuk absensi menggunakan kamera langsung.
+            </div>
+          </div>
+
+          <!-- GPS Status Box -->
+          <div class="gps-box">
+            <div>
+              <div class="small"><strong>Lokasi GPS:</strong> <span id="gps-text" class="muted">Belum diambil</span></div>
+              <div id="gps-acc" class="muted xsmall"></div>
+            </div>
+            <button id="btn-refresh-gps" class="btn btn-ghost btn-sm" type="button">Perbarui GPS</button>
+          </div>
+
+          <!-- Action Buttons -->
+          <div class="action-row">
+            <button id="btn-checkin" class="btn btn-success btn-lg" type="button">Check-In (Masuk)</button>
+            <button id="btn-checkout" class="btn btn-warning btn-lg" type="button">Check-Out (Pulang)</button>
+          </div>
+        </div>
+
+        <!-- Result Card -->
+        <div id="verify-result" class="card hidden">
+          <div class="result-header">
+            <span id="res-badge" class="pill">-</span>
+            <span id="res-latency" class="muted small"></span>
+          </div>
+          <p id="res-message" class="result-msg"></p>
+          <div id="res-metrics" class="metrics-grid"></div>
+        </div>
+      </div>
+
+      <!-- ==================== TAB 2: RIWAYAT SAYA ==================== -->
+      <div id="tab-mylogs" class="tab-panel hidden">
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">Riwayat Absensi Saya</h2>
+            <button id="btn-refresh-mylogs" class="btn btn-ghost btn-sm" type="button">Muat Ulang</button>
+          </div>
+          <div id="mylogs-container" class="log-list">
+            <p class="muted">Memuat data...</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- ==================== TAB 3: PANEL ADMIN (ADMIN ONLY) ==================== -->
+      <div id="tab-admin" class="tab-panel hidden">
+        <!-- Card A: Buat Akun Karyawan -->
+        <div class="card">
+          <h2 class="card-title">1. Buat Akun Karyawan / Admin</h2>
+          <form id="form-create-user">
+            <div class="grid-2">
+              <div class="form-group">
+                <label for="cu-userid">User ID / NIP</label>
+                <input id="cu-userid" type="text" placeholder="EMP-001" required />
+              </div>
+              <div class="form-group">
+                <label for="cu-role">Role</label>
+                <select id="cu-role">
+                  <option value="EMPLOYEE">EMPLOYEE</option>
+                  <option value="ADMIN">ADMIN</option>
+                </select>
+              </div>
+            </div>
+            <div class="grid-2">
+              <div class="form-group">
+                <label for="cu-fullname">Nama Lengkap</label>
+                <input id="cu-fullname" type="text" placeholder="Budi Santoso" required />
+              </div>
+              <div class="form-group">
+                <label for="cu-password">Password (min 6 karakter)</label>
+                <input id="cu-password" type="password" minlength="6" placeholder="••••••" required />
+              </div>
+            </div>
+            <button type="submit" class="btn btn-primary">Buat Akun</button>
+          </form>
+          <div id="cu-result" class="alert hidden"></div>
+        </div>
+
+        <!-- Card B: Enroll Wajah Karyawan -->
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">2. Daftarkan Wajah (Enroll)</h2>
+            <button id="btn-enroll-cam" class="btn btn-ghost btn-sm" type="button">Pakai Kamera</button>
+          </div>
+
+          <div id="enroll-cam-wrap" class="camera-box hidden">
+            <video id="enroll-video" autoplay playsinline muted></video>
+            <div class="face-guide" aria-hidden="true"></div>
+          </div>
+          <div id="enroll-cam-actions" class="hidden" style="margin-bottom: 12px;">
+            <button id="btn-enroll-snap" class="btn btn-info btn-sm" type="button">Jepret Foto Wajah</button>
+            <button id="btn-enroll-stop" class="btn btn-ghost btn-sm" type="button">Tutup Kamera</button>
+          </div>
+
+          <form id="form-enroll">
+            <div class="grid-2">
+              <div class="form-group">
+                <label for="en-userid">User ID / NIP (wajib sama dengan akun)</label>
+                <input id="en-userid" type="text" placeholder="Persis sama, misal: EMP-001" required />
+              </div>
+              <div class="form-group">
+                <label for="en-fullname">Nama Lengkap (opsional)</label>
+                <input id="en-fullname" type="text" placeholder="Otomatis dari akun jika kosong" />
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label for="en-file">Foto Wajah (1 foto jelas menghadap depan, maks 5 MB)</label>
+              <input id="en-file" type="file" accept="image/*" capture="user" />
+            </div>
+
+            <div id="en-preview-wrap" class="preview-wrap hidden">
+              <img id="en-preview-img" alt="Pratinjau foto enroll" />
+              <span id="en-preview-label" class="muted xsmall"></span>
+            </div>
+
+            <div class="checkbox-row">
+              <label class="checkbox-label">
+                <input id="en-overwrite" type="checkbox" />
+                <span>Overwrite (timpa foto jika user sudah terdaftar)</span>
+              </label>
+              <label class="checkbox-label">
+                <input id="en-checkdup" type="checkbox" checked />
+                <span>Cek duplikasi wajah lintas akun (1:N)</span>
+              </label>
+            </div>
+
+            <button id="btn-enroll-submit" type="submit" class="btn btn-primary">Simpan Wajah (Enroll)</button>
+          </form>
+          <div id="en-result" class="alert hidden"></div>
+        </div>
+
+        <!-- Card C: Kelola Profil Wajah -->
+        <div class="card">
+          <h2 class="card-title">3. Cek &amp; Kelola Profil Wajah</h2>
+          <div class="inline-row">
+            <input id="prof-userid" type="text" placeholder="Masukkan User ID (misal EMP-001)" />
+            <button id="btn-prof-check" class="btn btn-info" type="button">Cek</button>
+          </div>
+          <div id="prof-result" class="alert hidden"></div>
+          <div id="prof-actions" class="action-row hidden" style="margin-top: 10px;">
+            <button id="btn-prof-deactivate" class="btn btn-warning btn-sm" type="button">Nonaktifkan (Soft Delete)</button>
+            <button id="btn-prof-delete" class="btn btn-danger btn-sm" type="button">Hapus Permanen</button>
+          </div>
+        </div>
+
+        <!-- Card D: Export Laporan Excel (.xlsx) -->
+        <div class="card">
+          <h2 class="card-title">4. Export Laporan Absensi (.xlsx)</h2>
+          <p class="muted small" style="margin: 0 0 12px;">
+            Unduh file Excel 3 sheet: <strong>Rekap Harian</strong>, <strong>Ringkasan Karyawan</strong>, dan <strong>Detail Audit Log</strong>.
+          </p>
+          <form id="form-export-report">
+            <div class="grid-2">
+              <div class="form-group">
+                <label for="rep-from">Dari Tanggal</label>
+                <input id="rep-from" type="date" required />
+              </div>
+              <div class="form-group">
+                <label for="rep-to">Sampai Tanggal</label>
+                <input id="rep-to" type="date" required />
+              </div>
+            </div>
+            <div class="form-group">
+              <label for="rep-userid">Filter User ID (opsional — kosongkan untuk semua karyawan)</label>
+              <input id="rep-userid" type="text" placeholder="Semua karyawan" />
+            </div>
+            <button id="btn-export-xlsx" type="submit" class="btn btn-success">Download Laporan (.xlsx)</button>
+          </form>
+          <div id="rep-result" class="alert hidden"></div>
+        </div>
+
+        <!-- Card E: Audit Log Seluruh Karyawan -->
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">5. Audit Log Absensi (Semua User)</h2>
+            <button id="btn-refresh-alllogs" class="btn btn-ghost btn-sm" type="button">Muat Ulang</button>
+          </div>
+          <div class="inline-row" style="margin-bottom: 12px;">
+            <input id="alllogs-filter-uid" type="text" placeholder="Filter User ID (opsional)" />
+            <select id="alllogs-limit" style="max-width: 110px;">
+              <option value="30">30 log</option>
+              <option value="100">100 log</option>
+              <option value="200">200 log</option>
+            </select>
+            <button id="btn-alllogs-search" class="btn btn-primary btn-sm" type="button">Filter</button>
+          </div>
+          <div id="alllogs-container" class="log-list">
+            <p class="muted">Klik Muat Ulang untuk menampilkan log.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Hidden canvas untuk capture snapshot kamera -->
+  <canvas id="capture-canvas" class="hidden"></canvas>
+
+  <script src="/app.js"></script>
+</body>
+</html>

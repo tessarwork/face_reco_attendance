@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily SQLite WAL Backup Timer for Absen Engine
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+RandomizedDelaySec=5m
+Persistent=true
+Unit=absen-backup.service
+
+[Install]
+WantedBy=timers.target
