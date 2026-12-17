@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -49,6 +50,28 @@ func (sr *statusRecorder) Write(b []byte) (int, error) {
 	n, err := sr.ResponseWriter.Write(b)
 	sr.bytes += n
 	return n, err
+}
+
+// extractClientIP membaca IP asli klien dari X-Real-IP / X-Forwarded-For jika request
+// datang melalui reverse proxy lokal (Nginx di loopback 127.0.0.1 / ::1).
+func extractClientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(host)
+	if ip != nil && ip.IsLoopback() {
+		if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); realIP != "" {
+			return realIP
+		}
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			parts := strings.Split(xff, ",")
+			if first := strings.TrimSpace(parts[0]); first != "" {
+				return first
+			}
+		}
+	}
+	return r.RemoteAddr
 }
 
 // withMiddlewares membungkus http.Handler dengan Recovery, RequestID, CORS, dan Access Logging.
@@ -104,6 +127,7 @@ func withMiddlewares(next http.Handler, logger *slog.Logger, corsOrigin string) 
 				"status", rec.status,
 				"latency_ms", fmt.Sprintf("%.2f", latencyMs),
 				"bytes", rec.bytes,
+				"client_ip", extractClientIP(r),
 				"remote_addr", r.RemoteAddr,
 			)
 		}()

@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Absen Engine — HTTPS Edge Check</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 520px; margin: 24px auto; padding: 0 16px; background: #0f172a; color: #e2e8f0; }
+    .card { background: #1e293b; border-radius: 12px; padding: 18px; margin-bottom: 14px; border: 1px solid #334155; }
+    h1 { font-size: 1.25rem; margin: 0 0 8px; }
+    .badge { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 0.85rem; font-weight: 600; }
+    .ok { background: #065f46; color: #a7f3d0; }
+    .err { background: #7f1d1d; color: #fecaca; }
+    button { background: #0284c7; color: #fff; border: none; padding: 10px 14px; border-radius: 8px; font-weight: 600; cursor: pointer; margin-right: 8px; margin-top: 8px; }
+    pre { background: #020617; padding: 10px; border-radius: 8px; overflow-x: auto; font-size: 0.82rem; }
+    video { width: 100%; border-radius: 8px; margin-top: 10px; display: none; background: #000; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Absen Engine (Orange Pi Edge)</h1>
+    <div>HTTPS Secure Context: <span id="tls-status" class="badge">Checking...</span></div>
+    <div style="margin-top:8px;">Backend Health (<code>/health</code>): <span id="api-status" class="badge">Checking...</span></div>
+    <pre id="health-json">Loading...</pre>
+  </div>
+
+  <div class="card">
+    <h1>Uji Izin Kamera &amp; GPS HP</h1>
+    <button onclick="testCamera()">Tes Kamera Depan</button>
+    <button onclick="testGPS()">Tes GPS</button>
+    <video id="cam" autoplay playsinline muted></video>
+    <pre id="device-out">Klik tombol di atas untuk memverifikasi kamera &amp; GPS lewat HTTPS.</pre>
+  </div>
+
+  <script>
+    const tlsEl = document.getElementById('tls-status');
+    tlsEl.textContent = window.isSecureContext ? 'SECURE (HTTPS)' : 'INSECURE (HTTP)';
+    tlsEl.className = 'badge ' + (window.isSecureContext ? 'ok' : 'err');
+
+    fetch('/health')
+      .then(async r => ({ status: r.status, data: await r.json() }))
+      .then(res => {
+        const el = document.getElementById('api-status');
+        el.textContent = res.status === 200 ? 'UP (200)' : 'DEGRADED (' + res.status + ')';
+        el.className = 'badge ' + (res.status === 200 ? 'ok' : 'err');
+        document.getElementById('health-json').textContent = JSON.stringify(res.data, null, 2);
+      })
+      .catch(err => {
+        const el = document.getElementById('api-status');
+        el.textContent = 'UNREACHABLE';
+        el.className = 'badge err';
+        document.getElementById('health-json').textContent = String(err);
+      });
+
+    async function testCamera() {
+      const out = document.getElementById('device-out');
+      const vid = document.getElementById('cam');
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' }, audio: false });
+        vid.srcObject = stream;
+        vid.style.display = 'block';
+        out.textContent = 'Kamera depan berhasil menyala melalui HTTPS!';
+      } catch (e) {
+        out.textContent = 'Gagal akses kamera: ' + e.message;
+      }
+    }
+
+    function testGPS() {
+      const out = document.getElementById('device-out');
+      if (!navigator.geolocation) {
+        out.textContent = 'Geolocation tidak didukung browser.';
+        return;
+      }
+      out.textContent = 'Mengambil koordinat GPS...';
+      navigator.geolocation.getCurrentPosition(
+        pos => {
+          out.textContent = JSON.stringify({
+            latitude: pos.coords.latitude,
+            longitude: pos.coords.longitude,
+            accuracy_meters: pos.coords.accuracy
+          }, null, 2);
+        },
+        err => { out.textContent = 'Gagal ambil GPS: ' + err.message; },
+        { enableHighAccuracy: true, timeout: 10000 }
+      );
+    }
+  </script>
+</body>
+</html>

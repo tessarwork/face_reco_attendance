@@ -26,6 +26,7 @@ The architecture pairs an ultra-lightweight **Go Edge REST API Backend** (`8.11 
   * **Layer 1 (`ALREADY_ENROLLED`):** Rejects overwriting an existing profile unless an Admin explicitly passes `overwrite=true`.
   * **Layer 2 (`DUPLICATE_FACE`):** Runs a **1:N** cross-user similarity check during enrollment so the same face cannot be registered under multiple employee IDs.
 * **Data-Driven Biometric Evaluation (`evaluation_threshold.py`):** Full LFW evaluation (10-fold CV, EER, **2,000,000 extended impostor pairs** down to $\text{FMR} = 10^{-5}$, and Open-Set 1:N simulations for $N = 100$ and $N = 500$).
+* **Proven on Real 484 MB Edge Hardware (Orange Pi Zero, 32-bit ARMv7):** Cross-compiled Go Controller (`7.2 MB` ARMv7 binary, `11.07 MB` RSS) + Python ONNX stack runs end-to-end using only **`156 MB` total OS RAM (`328 MB` still available)** with virtually zero swap usage and `34.0 °C` peak CPU temperature.
 
 ---
 
@@ -173,6 +174,33 @@ Measured end-to-end across **1 Go Controller + 1 Python Broker + 2 Python Worker
 | Duplicate Face Enrollment (`EMP-002` using `EMP-001` face) | `409 DUPLICATE_FACE` | **`29.45 ms`** | Cross-user 1:N check reports `conflict_user_id` |
 | 8 Concurrent HTTP Check-Ins (across 2 Python Workers) | `200 MATCH` (8/8) | **`242.38 ms`** total | Wall-clock time for all 8 parallel uploads |
 
+### 6. Real Edge Hardware Benchmark — Orange Pi Zero (`484 MB RAM`, 32-bit ARMv7)
+
+Deployed and tested end-to-end on a real **Orange Pi Zero** (**Allwinner H2+ 4-core ARMv7 `armv7l`**, **`484 MB` total RAM**, Armbian Debian 13 Trixie, Python `3.13.5`, cross-compiled Go binary via `GOOS=linux GOARCH=arm GOARM=7`):
+
+#### Memory & Thermal Footprint on 484 MB Board
+
+| Service | Runtime Stack | Measured `VmRSS` |
+| :--- | :--- | :---: |
+| **Go Controller (`absen-controller`)** | Cross-compiled ARMv7 (`7.2 MB` stripped binary) | **`11.07 MB`** |
+| **ZMQ Broker (`broker.py`)** | Python 3.13 + `python3-zmq` | **`13.72 MB`** |
+| **Worker (`worker.py`)** | Python 3.13 + `python3-zmq` + SQLite WAL | **`23.37 MB`** |
+| **Inference Engine (`server_face_engine.py`)** | Python 3.13 + `python3-onnxruntime` (`1.21.0 armhf`) | **`131.59 MB`** |
+| **Sum of Process RSS / OS `free -m` Used** | **`156 MB` / `484 MB` used (`328 MB` available, Swap +1 MB)** | **`179.74 MB`** |
+| **CPU Temperature (`thermal_zone0`)** | Idle `22.5 °C` $\rightarrow$ After 4-way burst load | **`34.0 °C`** |
+
+#### End-to-End ARMv7 Latency & Throughput
+
+| Edge Scenario on Orange Pi Zero | HTTP Status | Total E2E Latency | ONNX Engine Time | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| Admin Login (`bcrypt` + JWT HS256) | `200 OK` | `446.9 ms` | — | Native ARMv7 `bcrypt` verification |
+| Enroll `EMP-001` (Cold First Run) | `201 Created` | `2,725.4 ms` | `2,680.0 ms` | First cold inference after model load |
+| Geofence Fast-Fail (`1.2 km` outside office) | `403 OUT_OF_GEOFENCE` | **`12.0 ms`** | `0 ms` | Rejected at Go edge without invoking ONNX |
+| Single Warm 1:1 Check-In (`55.6 m` inside) | **`200 MATCH`** | **`1,327.9 ms`** | **`1,291.7 ms`** | `sim=1.0`, `dist=55.6 m` + shift evaluation |
+| 4 Concurrent Check-Ins Burst | **`200 MATCH` (4/4)** | `5,278.3 ms` total | `~1,291 ms/req` | **Throughput `0.76 req/s`** (~45 check-ins/min) |
+
+> **Field-Verified Resilience:** During cold ONNX load on ARMv7 (~13s), the initial worker health ping hit its 5s timeout—`FaceEngineClient` triggered **Lazy Pirate** socket reset and automatically recovered to `HTTP 200 UP` without restarting any process.
+
 ---
 
 ## Project Structure
@@ -188,8 +216,14 @@ face_reco_attendance/
 │   ├── schedule.go             # WIB work-schedule evaluation (ON_TIME / LATE / EARLY_LEAVE)
 │   ├── zmq_pool.go             # Concurrent-safe ZeroMQ REQ pool + Lazy Pirate timeout recovery
 │   ├── handlers.go             # REST handlers, edge image validation & HTTP status mapping
-│   ├── middleware.go           # X-Request-ID tracing, slog access logging, panic recovery, CORS
+│   ├── middleware.go           # X-Request-ID tracing, X-Real-IP, slog access logging, panic recovery
 │   └── controller_test.go      # Unit tests (Auth, RBAC, Geofence, Schedule, Handlers — race-tested)
+├── deploy/
+│   └── nginx/                  # Nginx reverse proxy configs, TLS setup script & health landing page
+│       ├── absen.conf          # HTTPS TLS 1.2/1.3, login/API rate limiting, keepalive proxy
+│       ├── absen_proxy_params.conf
+│       ├── index.html          # Lightweight HTTPS connectivity & status test page
+│       └── setup_orangepi_nginx.sh # One-command Nginx + SAN SSL installer for Orange Pi / Debian
 ├── FaceEngine.py               # Core inference class (SCRFD detection, alignment, MobileFaceNet)
 ├── server_face_engine.py       # ZeroMQ REP singleton daemon wrapping FaceEngine
 ├── broker.py                   # ZeroMQ ROUTER <-> DEALER load-balancing proxy
@@ -256,6 +290,9 @@ pip install -r requirements.txt
 # Build Go Backend Controller (single ~11 MB binary, pure Go without CGO)
 cd controller
 go build -o absen-controller .
+
+# Optional: Cross-compile for 32-bit ARMv7 edge boards (e.g., Orange Pi Zero — ~7.2 MB stripped)
+GOOS=linux GOARCH=arm GOARM=7 go build -ldflags="-s -w" -o absen-controller-armv7 .
 cd ..
 ```
 
@@ -369,7 +406,7 @@ Clients send multipart frames to the Broker (`tcp://127.0.0.1:5556`) structured 
 
 * [x] **Go REST API Controller (`controller/`):** Lightweight `net/http` + pure-Go ZeroMQ gateway (`8.11 MB` idle RSS) with bounded connection pooling, image edge validation, and `X-Request-ID` tracing.
 * [x] **Standalone Auth, Geofencing & Shift Engine:** JWT HS256 + `bcrypt` authentication, RBAC (`ADMIN`/`EMPLOYEE`), anti-impersonation/anti-cheat enforcement, Haversine GPS geofencing, and WIB work-schedule rules.
-* [ ] **Nginx Reverse Proxy & HTTPS Setup:** TLS termination (Let's Encrypt / local cert), IP rate limiting, and static mobile web serving.
+* [x] **Nginx Reverse Proxy & HTTPS Config (`deploy/nginx/`):** TLS 1.2/1.3 termination (SAN local cert / Certbot ready), login & API rate limiting (`limit_req`), keepalive upstream proxy, and automated Orange Pi / Debian installer script.
 * [ ] **Lightweight Mobile Web UI (`frontend/`):** HTML5 camera (`getUserMedia`) + GPS check-in interface and Admin enrollment dashboard.
 * [ ] **Anti-Spoofing / Liveness Detection:** Presentation-attack detection (preventing phone screen / printed photo spoofing) prior to embedding extraction.
 * [ ] **Containerization & Process Management:** `systemd` unit files / `docker-compose.yml` for automated multi-service startup.
