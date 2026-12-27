@@ -13,8 +13,10 @@ WorkingDirectory=__APP_DIR__
 Environment=PYTHONUNBUFFERED=1
 Environment=THRESHOLD=0.35
 Environment=DUPLICATE_THRESHOLD=0.50
+Environment=IDENTIFY_THRESHOLD=0.45
+Environment=IDENTIFY_MARGIN=0.05
 EnvironmentFile=-__APP_DIR__/.env
-ExecStart=__PYTHON_BIN__ __APP_DIR__/worker.py --worker-id worker-%i --db __APP_DIR__/absen.db --threshold ${THRESHOLD} --duplicate-threshold ${DUPLICATE_THRESHOLD}
+ExecStart=__PYTHON_BIN__ __APP_DIR__/worker.py --worker-id worker-%i --db __APP_DIR__/absen.db --threshold ${THRESHOLD} --duplicate-threshold ${DUPLICATE_THRESHOLD} --identify-threshold ${IDENTIFY_THRESHOLD} --identify-margin ${IDENTIFY_MARGIN}
 KillSignal=SIGTERM
 Restart=on-failure
 RestartSec=3

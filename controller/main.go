@@ -95,6 +95,10 @@ func main() {
 	lateTolMin := flag.Int("late-tolerance", envIntOrDefault("LATE_TOLERANCE_MIN", 15), "Late check-in tolerance in minutes")
 	defaultCooldown := flag.Int("default-cooldown", envIntOrDefault("DEFAULT_COOLDOWN_SEC", 60), "Default anti-double-tap cooldown in seconds")
 
+	// Kiosk Mode flags (1:N shared terminal protected by X-Kiosk-Key)
+	kioskAPIKey := flag.String("kiosk-api-key", envOrDefault("KIOSK_API_KEY", ""), "Shared secret key (X-Kiosk-Key) to enable Kiosk Mode endpoints")
+	kioskCooldown := flag.Int("kiosk-cooldown", envIntOrDefault("KIOSK_COOLDOWN_SEC", 120), "Anti-double-scan cooldown in seconds for Kiosk Mode")
+
 	flag.Parse()
 	logger := buildLogger(*logLevel)
 
@@ -180,6 +184,7 @@ func main() {
 	}
 
 	handler := NewAPIHandler(pool, authSvc, geofence, schedule, int64(*maxUploadMB)<<20, logger)
+	handler.SetKioskConfig(*kioskAPIKey, *kioskCooldown)
 	mux := http.NewServeMux()
 	handler.RegisterRoutes(mux)
 
@@ -204,6 +209,8 @@ func main() {
 			"office_radius_m", geofence.RadiusMeters,
 			"work_hours", *workStartStr+"-"+*workEndStr,
 			"default_cooldown_s", schedule.DefaultCooldown,
+			"kiosk_enabled", strings.TrimSpace(*kioskAPIKey) != "",
+			"kiosk_cooldown_s", *kioskCooldown,
 		)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("http_server_failed", "error", err)

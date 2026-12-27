@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,13 +16,15 @@ import (
 
 // APIHandler menangani endpoint REST API, auth RBAC, geofencing, shift rules, dan ZMQ forwarding.
 type APIHandler struct {
-	client         WorkerClient
-	auth           *AuthService
-	geofence       GeofenceConfig
-	schedule       WorkSchedule
-	maxUploadBytes int64
-	logger         *slog.Logger
-	nowFunc        func() time.Time
+	client           WorkerClient
+	auth             *AuthService
+	geofence         GeofenceConfig
+	schedule         WorkSchedule
+	maxUploadBytes   int64
+	logger           *slog.Logger
+	nowFunc          func() time.Time
+	kioskAPIKey      string
+	kioskCooldownSec int
 }
 
 // NewAPIHandler menginisialisasi REST API handler lengkap untuk mode standalone.
@@ -40,13 +43,39 @@ func NewAPIHandler(
 		logger = slog.Default()
 	}
 	return &APIHandler{
-		client:         client,
-		auth:           auth,
-		geofence:       geofence,
-		schedule:       schedule,
-		maxUploadBytes: maxUploadBytes,
-		logger:         logger,
-		nowFunc:        time.Now,
+		client:           client,
+		auth:             auth,
+		geofence:         geofence,
+		schedule:         schedule,
+		maxUploadBytes:   maxUploadBytes,
+		logger:           logger,
+		nowFunc:          time.Now,
+		kioskCooldownSec: 120,
+	}
+}
+
+// SetKioskConfig mengaktifkan/mengonfigurasi Kiosk Mode (X-Kiosk-Key & cooldown detik).
+func (h *APIHandler) SetKioskConfig(apiKey string, cooldownSec int) {
+	h.kioskAPIKey = strings.TrimSpace(apiKey)
+	if cooldownSec >= 0 {
+		h.kioskCooldownSec = cooldownSec
+	}
+}
+
+// requireKioskKey memvalidasi header X-Kiosk-Key dengan constant-time compare.
+func (h *APIHandler) requireKioskKey(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		reqID := RequestIDFromContext(r.Context())
+		if h.kioskAPIKey == "" {
+			writeError(w, http.StatusServiceUnavailable, reqID, "KIOSK_DISABLED", "Kiosk mode is disabled (set KIOSK_API_KEY in .env)")
+			return
+		}
+		provided := strings.TrimSpace(r.Header.Get("X-Kiosk-Key"))
+		if provided == "" || subtle.ConstantTimeCompare([]byte(provided), []byte(h.kioskAPIKey)) != 1 {
+			writeError(w, http.StatusUnauthorized, reqID, "INVALID_KIOSK_KEY", "Invalid or missing X-Kiosk-Key")
+			return
+		}
+		next(w, r)
 	}
 }
 
@@ -59,6 +88,10 @@ func (h *APIHandler) RegisterRoutes(mux *http.ServeMux) {
 	// Karyawan & Admin (wajib JWT valid)
 	mux.HandleFunc("POST /api/v1/verify", h.auth.RequireAuth(h.HandleVerify))
 	mux.HandleFunc("GET /api/v1/logs/me", h.auth.RequireAuth(h.HandleGetMyLogs))
+
+	// Khusus Perangkat Kiosk (wajib header X-Kiosk-Key; terisolasi dari Panel Admin)
+	mux.HandleFunc("GET /api/v1/kiosk/status", h.requireKioskKey(h.HandleKioskStatus))
+	mux.HandleFunc("POST /api/v1/kiosk/attend", h.requireKioskKey(h.HandleKioskAttend))
 
 	// Khusus ADMIN (wajib JWT valid + role == ADMIN)
 	mux.HandleFunc("POST /api/v1/admin/users", h.auth.RequireRole("ADMIN", h.HandleCreateUser))
@@ -349,6 +382,112 @@ func (h *APIHandler) HandleIdentify(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		h.handleWorkerError(w, reqID, err)
 		return
+	}
+
+	writeJSON(w, mapIdentifyHTTPStatus(resp), resp)
+}
+
+// HandleKioskStatus memverifikasi kunci Kiosk dan mengembalikan konfigurasi jadwal kerja untuk UI Kiosk.
+func (h *APIHandler) HandleKioskStatus(w http.ResponseWriter, r *http.Request) {
+	reqID := RequestIDFromContext(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success":          true,
+		"status":           "READY",
+		"request_id":       reqID,
+		"work_start":       fmt.Sprintf("%02d:%02d", h.schedule.StartHour, h.schedule.StartMinute),
+		"work_end":         fmt.Sprintf("%02d:%02d", h.schedule.EndHour, h.schedule.EndMinute),
+		"cooldown_seconds": h.kioskCooldownSec,
+		"server_time_wib":  h.nowFunc().In(wibZone).Format(time.RFC3339),
+	})
+}
+
+// HandleKioskAttend melayani absensi 1:N tanpa login per karyawan untuk perangkat Kiosk bersama.
+func (h *APIHandler) HandleKioskAttend(w http.ResponseWriter, r *http.Request) {
+	reqID := RequestIDFromContext(r.Context())
+
+	imgBytes, statusCode, err := h.parseMultipartSingleImage(w, r, "image")
+	if err != nil {
+		writeError(w, statusCode, reqID, "INVALID_REQUEST", err.Error())
+		return
+	}
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
+
+	checkType := strings.ToUpper(strings.TrimSpace(r.FormValue("check_type")))
+	if checkType == "" {
+		checkType = "AUTO"
+	}
+	switch checkType {
+	case "AUTO", "CHECK_IN", "CHECK_OUT":
+	default:
+		writeError(w, http.StatusBadRequest, reqID, "INVALID_REQUEST", "Field 'check_type' must be AUTO, CHECK_IN, or CHECK_OUT")
+		return
+	}
+
+	// Default log_unknown=false untuk Kiosk agar orang lewat saat auto-scan tidak memenuhi tabel log
+	logUnknown := false
+	if ok, val, err := parseOptionalBool(r.FormValue("log_unknown")); err != nil {
+		writeError(w, http.StatusBadRequest, reqID, "INVALID_REQUEST", "Invalid boolean for 'log_unknown'")
+		return
+	} else if ok {
+		logUnknown = val
+	}
+
+	deviceInfo := strings.TrimSpace(r.FormValue("device_info"))
+	if deviceInfo == "" {
+		deviceInfo = "Kiosk-Terminal"
+	}
+
+	now := h.nowFunc()
+	evalIn := h.schedule.Evaluate("CHECK_IN", now)
+	evalOut := h.schedule.Evaluate("CHECK_OUT", now)
+
+	extraMeta := map[string]any{
+		"source": "KIOSK",
+	}
+
+	header := map[string]any{
+		"action":      "identify",
+		"request_id":  reqID,
+		"check_type":  checkType,
+		"device_info": deviceInfo,
+		"log_unknown": logUnknown,
+	}
+	if h.kioskCooldownSec > 0 {
+		header["cooldown_seconds"] = h.kioskCooldownSec
+	}
+
+	if checkType == "AUTO" {
+		header["schedule_evals"] = map[string]any{
+			"CHECK_IN":  evalIn,
+			"CHECK_OUT": evalOut,
+		}
+	} else {
+		eval := evalIn
+		if checkType == "CHECK_OUT" {
+			eval = evalOut
+		}
+		extraMeta["punctuality"] = eval.Punctuality
+		extraMeta["diff_minutes"] = eval.DiffMinutes
+		extraMeta["evaluated_at"] = eval.EvaluatedAt
+	}
+	header["extra_meta"] = extraMeta
+
+	resp, err := h.client.Call(r.Context(), header, imgBytes)
+	if err != nil {
+		h.handleWorkerError(w, reqID, err)
+		return
+	}
+
+	resolvedAction, _ := resp["action"].(string)
+	switch strings.ToUpper(resolvedAction) {
+	case "CHECK_IN":
+		resp["attendance_eval"] = evalIn
+	case "CHECK_OUT":
+		resp["attendance_eval"] = evalOut
 	}
 
 	writeJSON(w, mapIdentifyHTTPStatus(resp), resp)
@@ -732,6 +871,10 @@ func mapIdentifyHTTPStatus(resp map[string]any) int {
 	switch status {
 	case "MATCH", "UNKNOWN":
 		return http.StatusOK
+	case "AMBIGUOUS":
+		return http.StatusConflict
+	case "COOLDOWN":
+		return http.StatusTooManyRequests
 	case "NO_PROFILES":
 		return http.StatusNotFound
 	case "NO_FACE", "MULTIPLE_FACES", "FACE_TOO_SMALL", "LOW_CONFIDENCE":

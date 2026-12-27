@@ -21,6 +21,10 @@ BOOTSTRAP_ADMIN_PASSWORD="adminpass123"
 WORKERS=1
 THRESHOLD=0.35
 DUPLICATE_THRESHOLD=0.50
+IDENTIFY_THRESHOLD=0.45
+IDENTIFY_MARGIN=0.05
+KIOSK_API_KEY=""
+KIOSK_COOLDOWN_SEC=120
 GEOFENCE_ENABLED=false
 OFFICE_LAT=-6.2088
 OFFICE_LNG=106.8456
@@ -66,6 +70,8 @@ for ((i=1; i<=NUM_WORKERS; i++)); do
     --db "${ROOT_DIR}/absen.db" \
     --threshold "${THRESHOLD:-0.35}" \
     --duplicate-threshold "${DUPLICATE_THRESHOLD:-0.50}" \
+    --identify-threshold "${IDENTIFY_THRESHOLD:-0.45}" \
+    --identify-margin "${IDENTIFY_MARGIN:-0.05}" \
     </dev/null >>"${LOG_DIR}/worker-${i}.log" 2>&1 &
   echo $! > "${LOG_DIR}/worker-${i}.pid"
 done

@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <title>Absen Engine — Mode Kiosk (1:N)</title>
+  <link rel="stylesheet" href="/kiosk.css" />
+</head>
+<body>
+  <!-- ==================== SETUP VIEW (KONFIGURASI PERANGKAT KIOSK) ==================== -->
+  <section id="view-setup" class="setup-shell">
+    <div class="setup-card">
+      <div class="setup-brand">
+        <span class="brand-dot"></span>
+        <div>
+          <div class="brand-title">Absen Engine · Mode Kiosk</div>
+          <div class="muted small">Terminal Absensi Bersama (Identifikasi Wajah 1:N)</div>
+        </div>
+      </div>
+
+      <div id="https-warning" class="alert alert-warn hidden">
+        Halaman tidak berjalan di <strong>HTTPS</strong>. Browser memblokir kamera jika dibuka lewat HTTP biasa.
+      </div>
+
+      <form id="form-kiosk-setup" autocomplete="off">
+        <div class="form-group">
+          <label for="setup-key">Kiosk API Key (<code>KIOSK_API_KEY</code>)</label>
+          <input id="setup-key" type="password" placeholder="Masukkan kunci rahasia Kiosk dari .env server" required />
+        </div>
+        <div class="form-group">
+          <label for="setup-device">Nama Perangkat Kiosk</label>
+          <input id="setup-device" type="text" placeholder="Contoh: Kiosk-Pintu-Depan" value="Kiosk-Pintu-Depan" required />
+        </div>
+        <div class="setup-toggles">
+          <label class="toggle-check">
+            <input id="setup-autoscan" type="checkbox" checked />
+            <span>Aktifkan <strong>Auto-Scan</strong> (otomatis pindai wajah di depan kamera)</span>
+          </label>
+          <label class="toggle-check">
+            <input id="setup-sound" type="checkbox" checked />
+            <span>Aktifkan <strong>Efek Suara &amp; Sambutan</strong></span>
+          </label>
+        </div>
+
+        <button id="btn-setup-submit" type="submit" class="btn btn-primary btn-block btn-lg">
+          Aktifkan Mode Kiosk
+        </button>
+      </form>
+
+      <div id="setup-error" class="alert alert-err hidden"></div>
+
+      <div class="setup-footer">
+        <a href="/" class="link-muted">&larr; Kembali ke Login Karyawan / Panel Admin</a>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== MAIN KIOSK VIEW (FULLSCREEN TERMINAL) ==================== -->
+  <section id="view-kiosk" class="kiosk-shell hidden">
+    <!-- Top Header -->
+    <header class="kiosk-topbar">
+      <div class="kiosk-brand">
+        <span class="brand-dot"></span>
+        <div>
+          <div id="kiosk-device-title" class="brand-title">Kiosk-Pintu-Depan</div>
+          <div class="kiosk-subrow">
+            <span id="kiosk-health-pill" class="pill pill-muted">Checking...</span>
+            <span id="kiosk-schedule-info" class="muted xsmall">Shift: --:-- - --:-- WIB</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="kiosk-clock-wrap">
+        <div id="kiosk-clock" class="kiosk-clock">--:--:--</div>
+        <div id="kiosk-date" class="muted xsmall">---</div>
+      </div>
+
+      <div class="kiosk-top-actions">
+        <button id="btn-fullscreen" class="btn btn-ghost btn-sm" type="button" title="Layar Penuh">Layar Penuh</button>
+        <button id="btn-open-settings" class="btn btn-ghost btn-sm" type="button" title="Pengaturan Kiosk">&#9881;</button>
+      </div>
+    </header>
+
+    <!-- Main Body -->
+    <main class="kiosk-main">
+      <!-- Camera Stage -->
+      <div id="kiosk-stage" class="kiosk-stage state-idle">
+        <video id="kiosk-video" autoplay playsinline muted></video>
+        <div class="kiosk-vignette" aria-hidden="true"></div>
+        <div class="kiosk-face-guide" aria-hidden="true"></div>
+
+        <!-- Top Live Status Pill -->
+        <div class="stage-top-pill">
+          <span id="scan-status-pill" class="pill pill-info">Menyiapkan kamera...</span>
+        </div>
+
+        <!-- Camera Error / Inactive Placeholder -->
+        <div id="kiosk-cam-placeholder" class="cam-placeholder">
+          <p id="cam-placeholder-text">Menyalakan kamera depan...</p>
+          <button id="btn-retry-cam" class="btn btn-primary btn-sm hidden" type="button">Coba Nyalakan Kamera</button>
+        </div>
+
+        <!-- Result Overlay Banner -->
+        <div id="kiosk-banner" class="kiosk-banner hidden">
+          <div class="banner-top">
+            <span id="banner-badge" class="pill">-</span>
+            <span id="banner-meta" class="xsmall"></span>
+          </div>
+          <div id="banner-title" class="banner-title">-</div>
+          <div id="banner-sub" class="banner-sub">-</div>
+        </div>
+      </div>
+
+      <!-- Controls Panel -->
+      <div class="kiosk-controls">
+        <!-- Mode Switcher (AUTO / CHECK_IN / CHECK_OUT) -->
+        <div class="mode-group" role="radiogroup" aria-label="Mode Absensi">
+          <button class="mode-btn active" data-mode="AUTO" type="button">
+            <span class="mode-label">Otomatis</span>
+            <span class="mode-hint">Masuk / Pulang</span>
+          </button>
+          <button class="mode-btn" data-mode="CHECK_IN" type="button">
+            <span class="mode-label">Masuk</span>
+            <span class="mode-hint">Check-In</span>
+          </button>
+          <button class="mode-btn" data-mode="CHECK_OUT" type="button">
+            <span class="mode-label">Pulang</span>
+            <span class="mode-hint">Check-Out</span>
+          </button>
+        </div>
+
+        <!-- Action Row -->
+        <div class="kiosk-action-row">
+          <button id="btn-scan-now" class="btn btn-success btn-xl" type="button">
+            Absen Sekarang
+          </button>
+          <button id="btn-toggle-autoscan" class="btn btn-ghost" type="button">
+            Auto-Scan: ON
+          </button>
+          <button id="btn-toggle-sound" class="btn btn-ghost" type="button">
+            Suara: ON
+          </button>
+        </div>
+
+        <!-- Recent Successful Check-Ins -->
+        <div class="recent-box">
+          <div class="recent-header">
+            <span class="small"><strong>Absensi Terbaru (Sesi Ini)</strong></span>
+            <span id="wakelock-indicator" class="muted xsmall">Layar Aktif</span>
+          </div>
+          <div id="recent-list" class="recent-list">
+            <span class="muted xsmall">Belum ada karyawan yang absen di sesi ini.</span>
+          </div>
+        </div>
+      </div>
+    </main>
+  </section>
+
+  <!-- Hidden canvases for JPEG snapshot & lightweight motion detection -->
+  <canvas id="kiosk-capture-canvas" class="hidden"></canvas>
+  <canvas id="kiosk-motion-canvas" class="hidden"></canvas>
+
+  <script src="/kiosk.js"></script>
+</body>
+</html>

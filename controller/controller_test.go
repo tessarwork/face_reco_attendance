@@ -621,3 +621,104 @@ func TestReportExportXLSX(t *testing.T) {
 		}
 	})
 }
+
+func TestKioskEndpoints(t *testing.T) {
+	const kioskKey = "secret-kiosk-key-12345"
+
+	t.Run("Returns 503 when KIOSK_API_KEY is not configured", func(t *testing.T) {
+		env := newTestEnv(t, &mockWorkerClient{
+			fn: func(ctx context.Context, header map[string]any, imageFrames ...[]byte) (map[string]any, error) {
+				t.Fatal("worker must not be called when kiosk is disabled")
+				return nil, nil
+			},
+		}, GeofenceConfig{}, time.Date(2026, 12, 27, 8, 5, 0, 0, wibZone))
+
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/kiosk/status", nil)
+		rec := httptest.NewRecorder()
+		env.srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 KIOSK_DISABLED, got %d", rec.Code)
+		}
+	})
+
+	t.Run("Rejects wrong X-Kiosk-Key (401) and accepts valid key on /kiosk/status (200)", func(t *testing.T) {
+		env := newTestEnv(t, &mockWorkerClient{}, GeofenceConfig{}, time.Date(2026, 12, 27, 8, 5, 0, 0, wibZone))
+		env.handler.SetKioskConfig(kioskKey, 120)
+
+		badReq := httptest.NewRequest(http.MethodGet, "/api/v1/kiosk/status", nil)
+		badReq.Header.Set("X-Kiosk-Key", "wrong-key")
+		badRec := httptest.NewRecorder()
+		env.srv.ServeHTTP(badRec, badReq)
+		if badRec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for wrong key, got %d", badRec.Code)
+		}
+
+		okReq := httptest.NewRequest(http.MethodGet, "/api/v1/kiosk/status", nil)
+		okReq.Header.Set("X-Kiosk-Key", kioskKey)
+		okRec := httptest.NewRecorder()
+		env.srv.ServeHTTP(okRec, okReq)
+		if okRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 READY, got %d (%s)", okRec.Code, okRec.Body.String())
+		}
+	})
+
+	t.Run("POST /api/v1/kiosk/attend handles AUTO MATCH (200), COOLDOWN (429), and AMBIGUOUS (409)", func(t *testing.T) {
+		var capturedHeader map[string]any
+		var mockStatus string
+		env := newTestEnv(t, &mockWorkerClient{
+			fn: func(ctx context.Context, header map[string]any, imageFrames ...[]byte) (map[string]any, error) {
+				capturedHeader = header
+				return map[string]any{
+					"success":   mockStatus == "MATCH",
+					"is_match":  mockStatus == "MATCH",
+					"user_id":   "EMP-001",
+					"full_name": "Budi Santoso",
+					"action":    "CHECK_IN",
+					"status":    mockStatus,
+				}, nil
+			},
+		}, GeofenceConfig{Enabled: true, OfficeLat: -6.2, OfficeLng: 106.8, RadiusMeters: 50}, time.Date(2026, 12, 27, 8, 5, 0, 0, wibZone))
+		env.handler.SetKioskConfig(kioskKey, 120)
+
+		sendKiosk := func(statusToReturn string) *httptest.ResponseRecorder {
+			mockStatus = statusToReturn
+			req := buildMultipartRequest(t, "/api/v1/kiosk/attend", "", map[string]string{
+				"check_type":  "AUTO",
+				"device_info": "Kiosk-Lobi",
+			}, [][]byte{sampleJPEG})
+			req.Header.Set("X-Kiosk-Key", kioskKey)
+			rec := httptest.NewRecorder()
+			env.srv.ServeHTTP(rec, req)
+			return rec
+		}
+
+		// 1. MATCH (200) -> pastikan schedule_evals & cooldown dikirim, dan geofence tidak memblokir kiosk
+		recMatch := sendKiosk("MATCH")
+		if recMatch.Code != http.StatusOK {
+			t.Fatalf("expected 200 MATCH, got %d (%s)", recMatch.Code, recMatch.Body.String())
+		}
+		if capturedHeader["action"] != "identify" || capturedHeader["check_type"] != "AUTO" || capturedHeader["cooldown_seconds"] != 120 {
+			t.Fatalf("unexpected kiosk worker header: %+v", capturedHeader)
+		}
+		if _, hasEvals := capturedHeader["schedule_evals"].(map[string]any); !hasEvals {
+			t.Fatalf("expected schedule_evals for AUTO mode, got: %+v", capturedHeader)
+		}
+		var out map[string]any
+		_ = json.Unmarshal(recMatch.Body.Bytes(), &out)
+		if _, ok := out["attendance_eval"].(map[string]any); !ok {
+			t.Fatalf("expected attendance_eval in kiosk response, got: %+v", out)
+		}
+
+		// 2. COOLDOWN (429)
+		recCD := sendKiosk("COOLDOWN")
+		if recCD.Code != http.StatusTooManyRequests {
+			t.Fatalf("expected 429 COOLDOWN, got %d", recCD.Code)
+		}
+
+		// 3. AMBIGUOUS (409)
+		recAmb := sendKiosk("AMBIGUOUS")
+		if recAmb.Code != http.StatusConflict {
+			t.Fatalf("expected 409 AMBIGUOUS, got %d", recAmb.Code)
+		}
+	})
+}

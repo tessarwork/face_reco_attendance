@@ -124,11 +124,15 @@ class AttendanceWorker:
         engine_addr: str = "tcp://127.0.0.1:5555",
         default_threshold: float = 0.60,
         default_duplicate_threshold: float = 0.80,
+        default_identify_threshold: float = 0.45,
+        default_identify_margin: float = 0.05,
         default_input_size: Tuple[int, int] = (320, 320),
     ):
         self.worker_id = worker_id
         self.default_threshold = default_threshold
         self.default_duplicate_threshold = default_duplicate_threshold
+        self.default_identify_threshold = default_identify_threshold
+        self.default_identify_margin = default_identify_margin
         self.default_input_size = default_input_size
         self.logger = logging.getLogger(f"Worker[{worker_id}]")
 
@@ -137,7 +141,9 @@ class AttendanceWorker:
         self.logger.info(
             f"Worker siap | DB: {db_path} | Engine: {engine_addr} | "
             f"InputSize: {default_input_size} | Threshold: {default_threshold} | "
-            f"DuplicateThresh: {default_duplicate_threshold}"
+            f"DuplicateThresh: {default_duplicate_threshold} | "
+            f"IdentifyThresh: {default_identify_threshold} | "
+            f"IdentifyMargin: {default_identify_margin}"
         )
 
     @staticmethod
@@ -634,7 +640,10 @@ class AttendanceWorker:
         t_start = time.perf_counter()
         request_id = header.get("request_id")
         check_type = str(header.get("check_type", "IDENTIFY")).upper().strip()
-        threshold = float(header.get("threshold", self.default_threshold))
+        threshold = float(header.get("threshold", self.default_identify_threshold))
+        margin = float(header.get("identify_margin", self.default_identify_margin))
+        cooldown_sec = int(header.get("cooldown_seconds", 0))
+        log_unknown = bool(header.get("log_unknown", True))
         input_size = tuple(header.get("input_size", self.default_input_size))
 
         if not image_frames:
@@ -689,27 +698,133 @@ class AttendanceWorker:
         best_score = float(scores[best_idx])
         best_profile = profiles[best_idx]
 
-        is_match = bool(best_score >= threshold)
-        final_status = "MATCH" if is_match else "UNKNOWN"
-        matched_user = best_profile.user_id if is_match else "UNKNOWN"
+        second_scores = -1.0
+        if len(scores) > 1:
+            second_scores = float(np.partition(scores, -2)[-2])
 
-        total_ms = round((time.perf_counter() - t_start) * 1000, 2)
-        log_id = self.db.insert_log(
-            user_id=matched_user,
-            action=check_type,
-            status=final_status,
-            request_id=request_id,
-            similarity_score=round(best_score, 4),
-            threshold_used=threshold,
-            det_score=det_score,
-            latency_ms=total_ms,
-            latitude=header.get("latitude"),
-            longitude=header.get("longitude"),
-            device_info=header.get("device_info"),
-            snapshot_path=header.get("snapshot_path"),
-            extra_meta=header.get("extra_meta"),
+        score_gap = best_score - second_scores
+        is_ambiguous = bool(
+            len(scores) > 1
+            and best_score >= threshold
+            and margin > 0
+            and score_gap < margin
         )
 
+        is_match = bool(best_score >= threshold and not is_ambiguous)
+        if is_match:
+            matched_uid = best_profile.user_id
+
+            if check_type == "AUTO":
+                today_wib = datetime.now(WIB).strftime("%Y-%m-%d")
+                last_today = self.db.get_today_last_match(matched_uid, today_wib)
+                if last_today is None:
+                    check_type = "CHECK_IN"
+                else:
+                    last_act, last_ts = last_today
+                    elapsed = (datetime.now(WIB) - last_ts).total_seconds()
+                    if cooldown_sec > 0 and elapsed < cooldown_sec:
+                        sisa = int(cooldown_sec - elapsed)
+                        total_ms = round((time.perf_counter() - t_start) * 1000, 2)
+                        return {
+                            "success": False,
+                            "is_match": False,
+                            "request_id": request_id,
+                            "user_id": matched_uid,
+                            "full_name": best_profile.full_name,
+                            "action": last_act,
+                            "status": "COOLDOWN",
+                            "similarity_score": round(best_score, 4),
+                            "threshold_used": threshold,
+                            "det_score": round(det_score, 4),
+                            "engine_latency_ms": eng_resp.get("latency_ms", 0.0),
+                            "latency_ms": total_ms,
+                            "worker_id": self.worker_id,
+                            "message": f"{best_profile.full_name or matched_uid} baru saja {last_act}. Coba lagi dalam {sisa} detik.",
+                        }
+                    check_type = "CHECK_OUT"
+            elif cooldown_sec > 0:
+                last_match = self.db.get_last_match_timestamp(matched_uid, check_type)
+                if last_match is not None:
+                    elapsed = (datetime.now(WIB) - last_match).total_seconds()
+                    if elapsed < cooldown_sec:
+                        sisa = int(cooldown_sec - elapsed)
+                        total_ms = round((time.perf_counter() - t_start) * 1000, 2)
+                        log_id = self.db.insert_log(
+                            user_id=matched_uid,
+                            action=check_type,
+                            status="COOLDOWN",
+                            request_id=request_id,
+                            similarity_score=round(best_score, 4),
+                            threshold_used=threshold,
+                            det_score=det_score,
+                            latency_ms=total_ms,
+                            latitude=header.get("latitude"),
+                            longitude=header.get("longitude"),
+                            device_info=header.get("device_info"),
+                            extra_meta=header.get("extra_meta"),
+                        )
+                        return {
+                            "success": False,
+                            "is_match": False,
+                            "request_id": request_id,
+                            "user_id": matched_uid,
+                            "full_name": best_profile.full_name,
+                            "action": check_type,
+                            "status": "COOLDOWN",
+                            "similarity_score": round(best_score, 4),
+                            "threshold_used": threshold,
+                            "det_score": round(det_score, 4),
+                            "engine_latency_ms": eng_resp.get("latency_ms", 0.0),
+                            "latency_ms": total_ms,
+                            "log_id": log_id,
+                            "worker_id": self.worker_id,
+                            "message": f"{best_profile.full_name or matched_uid} baru saja melakukan {check_type}. Coba lagi dalam {sisa} detik.",
+                        }
+        if is_match:
+            final_status = "MATCH"
+            matched_user = best_profile.user_id
+            msg = f"Teridentifikasi sebagai {best_profile.full_name or best_profile.user_id}"
+        elif is_ambiguous:
+            final_status = "AMBIGUOUS"
+            matched_user = "UNKNOWN"
+            msg = "Wajah terlalu mirip dengan lebih dari satu profil. Posisikan wajah lebih jelas."
+        else:
+            final_status = "UNKNOWN"
+            matched_user = "UNKNOWN"
+            msg = "Wajah tidak dikenali di database"
+
+        total_ms = round((time.perf_counter() - t_start) * 1000, 2)
+
+        # Jika Go Controller mengirim schedule_evals (khusus mode AUTO),
+        # sisipkan hasil evaluasi sesuai check_type final ke extra_meta agar laporan Excel akurat.
+        extra_meta = header.get("extra_meta")
+        schedule_evals = header.get("schedule_evals")
+        if is_match and isinstance(schedule_evals, dict):
+            chosen_eval = schedule_evals.get(check_type)
+            if isinstance(chosen_eval, dict):
+                merged_meta = dict(extra_meta) if isinstance(extra_meta, dict) else {}
+                for k in ("punctuality", "diff_minutes", "evaluated_at"):
+                    if k in chosen_eval:
+                        merged_meta[k] = chosen_eval[k]
+                extra_meta = merged_meta
+
+        log_id = None
+        if is_match or log_unknown:
+            log_id = self.db.insert_log(
+                user_id=matched_user,
+                action=check_type,
+                status=final_status,
+                request_id=request_id,
+                similarity_score=round(best_score, 4),
+                threshold_used=threshold,
+                det_score=det_score,
+                latency_ms=total_ms,
+                latitude=header.get("latitude"),
+                longitude=header.get("longitude"),
+                device_info=header.get("device_info"),
+                snapshot_path=header.get("snapshot_path"),
+                extra_meta=extra_meta,
+            )
         return {
             "success": is_match,
             "is_match": is_match,
@@ -725,11 +840,7 @@ class AttendanceWorker:
             "latency_ms": total_ms,
             "log_id": log_id,
             "worker_id": self.worker_id,
-            "message": (
-                f"Teridentifikasi sebagai {best_profile.full_name or best_profile.user_id}"
-                if is_match
-                else "Wajah tidak dikenali di database"
-            ),
+            "message": msg,
         }
 
     def _handle_get_profile(self, header: Dict[str, Any]) -> Dict[str, Any]:
@@ -1035,6 +1146,18 @@ def main():
         default=[320, 320],
         help="Resolusi deteksi SCRFD (default: 320 320)",
     )
+    parser.add_argument(
+        "--identify-threshold",
+        type=float,
+        default=0.45,
+        help="Default Cosine Similarity threshold untuk mode Kiosk 1:N",
+    )
+    parser.add_argument(
+        "--identify-margin",
+        type=float,
+        default=0.05,
+        help="Selisih skor minimum Top-1 vs Top-2 pada mode Kiosk 1:N",
+    )
 
     args = parser.parse_args()
 
@@ -1044,6 +1167,8 @@ def main():
         engine_addr=args.engine,
         default_threshold=args.threshold,
         default_duplicate_threshold=args.duplicate_threshold,
+        default_identify_threshold=args.identify_threshold,
+        default_identify_margin=args.identify_margin,
         default_input_size=(args.input_size[0], args.input_size[1]),
     )
     server = WorkerServer(

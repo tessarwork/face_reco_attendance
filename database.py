@@ -30,6 +30,7 @@ class FaceProfile:
     created_at: str
     updated_at: str
 
+
 @dataclass
 class UserAccount:
     user_id: str
@@ -39,6 +40,7 @@ class UserAccount:
     is_active: bool
     created_at: str
     updated_at: str
+
 
 class AttendanceDB:
     """
@@ -274,9 +276,7 @@ class AttendanceDB:
         self._profile_cache.pop(user_id, None)
         return cur.rowcount > 0
 
-    def get_last_match_timestamp(
-        self, user_id: str, action: str
-    ) -> Optional[datetime]:
+    def get_last_match_timestamp(self, user_id: str, action: str) -> Optional[datetime]:
         """Mengambil timestamp absen sukses terakhir untuk pengecekan cooldown."""
         row = self.conn.execute(
             """
@@ -292,6 +292,30 @@ class AttendanceDB:
             return None
         try:
             return datetime.fromisoformat(row["created_at"])
+        except ValueError:
+            return None
+
+    def get_today_last_match(
+        self, user_id: str, date_wib: str
+    ) -> Optional[Tuple[str, datetime]]:
+        row = self.conn.execute(
+            """
+            SELECT action, created_at
+            FROM attendance_logs
+            WHERE user_id = ?
+                AND action IN ('CHECK_IN', 'CHECK_OUT')
+                AND status = 'MATCH'
+                AND substr(created_at, 1, 10) = ?
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (user_id, date_wib),
+        ).fetchone()
+        if row is None:
+            return None
+
+        try:
+            return row["action"], datetime.fromisoformat(row["created_at"])
         except ValueError:
             return None
 
@@ -402,22 +426,21 @@ class AttendanceDB:
             self.conn.close()
             self.conn = None
 
-
     def create_acc(
         self,
-        user_id: str, 
+        user_id: str,
         password_hash: str,
         full_name: str = "",
         role: str = "EMPLOYEE",
-    ) -> Optional[UserAccount]: 
+    ) -> Optional[UserAccount]:
         """membuat akun baru. Mengembalikan None jika user_id sudah ada"""
         now = _now_iso()
         role_norm = role.upper().strip()
-        if role_norm not in ("ADMIN", "EMPLOYEE"): 
+        if role_norm not in ("ADMIN", "EMPLOYEE"):
             role_norm = "EMPLOYEE"
 
-        try: 
-            with self.conn: 
+        try:
+            with self.conn:
                 self.conn.execute(
                     """
                     INSERT INTO accounts (
@@ -428,27 +451,27 @@ class AttendanceDB:
                     """,
                     (user_id, full_name, password_hash, role_norm, now, now),
                 )
-        except sqlite3.IntegrityError: 
+        except sqlite3.IntegrityError:
             return None
-        
+
         return self.get_acc(user_id)
 
     def get_acc(self, user_id: str) -> Optional[UserAccount]:
-        """ mengambil data akun untuk verifikasi login """
-        row  = self.conn.execute(
+        """mengambil data akun untuk verifikasi login"""
+        row = self.conn.execute(
             """
             SELECT user_id, full_name, password_hash, role, 
                    is_active, created_at, updated_at
             FROM accounts
             WHERE user_id = ?
 
-            """, 
+            """,
             (user_id,),
         ).fetchone()
 
         if row is None:
             return None
-        
+
         return UserAccount(
             user_id=row["user_id"],
             full_name=row["full_name"] or "",
@@ -458,9 +481,3 @@ class AttendanceDB:
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
-
-            
-
-
-
-    
